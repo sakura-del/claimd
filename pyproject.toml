@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claimd"
+version = "0.1.0"
+description = "Deterministic L0 Issue-to-PR daemon for Claude Code with git worktree isolation, zero-token polling, and human-safe guardrails."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "sakura-del" }]
+keywords = ["github", "claude-code", "automation", "daemon", "worktree"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+   "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.scripts]
+claimd = "claimd.cli:main"
+
+[project.urls]
+Repository = "https://github.com/sakura-del/claimd"
+Issues = "https://github.com/sakura-del/claimd/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]

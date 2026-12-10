@@ -1,0 +1,18 @@
+[repo]
+base_branch = "main"
+branch_prefix = "agent/issue-"
+review_bots = ["coderabbitai"]
+
+[daemon]
+max_workers = 2
+
+[gates]
+max_changed_files = 8
+protected_paths = ["docs/", "contracts/"]
+test_cmd = "pnpm test && pnpm typecheck"
+docs_cmd = ""
+max_local_retries = 2
+
+[isolation]
+port_base = 21000
+worktree_init_cmd = "pnpm install --frozen-lockfile"

@@ -1,0 +1,185 @@
+# claimd
+
+**`claimd`** — Like OpenAI Symphony, but **GitHub-native**, **zero-dependency Python**, **human-in-the-loop by design**, and built to run 24/7 on a single Linux box via `systemd`.
+
+**English** | [简体中文](./README.zh-CN.md)
+
+[![CI](https://github.com/sakura-del/claimd/actions/workflows/ci.yml/badge.svg)](https://github.com/sakura-del/claimd/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)
+![Zero runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+
+| Dimension | `claimd` | `openai/symphony` | `claude-code-action` | DIY Cron + Worktree Scripts |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tracker & Stack** | **GitHub Issues/PRs**, Pure Python 3.11+ (`0` deps) | Linear-first, Elixir / OTP | GitHub Actions Runner (TypeScript) | GitHub CLI + Bash / Python |
+| **Idle Polling Cost** | **0 Tokens** (Deterministic L0 loop) | 0 Tokens (Orchestrator loop) | 0 Tokens (Webhook triggered) | Varies (Often burns tokens or cron-spams) |
+| **Session Cache & Context** | **Persistent local worktree + `--resume`** | Isolated workspace per run | Cold-start container on every trigger | Stateless retry or context loss |
+| **Human Co-Editing Safety** | **Assignee yield + Remote rebase sync + SHA-anchored push** | Agent-owned branch model | Manual conflict resolution | Blind `--force` overwrite or crash |
+| **Escalation Guardrails** | **Hard diff/path gates (`exit 42`) → `allow:*` warm resume** | Prompt-level instructions | CI failure only | Infinite retry loop or hard abort |
+| **Zombie / Split-Brain Defense** | **SQLite WAL lease + `PGID` tree kill + `epoch` fencing** | OTP supervisor tree | GitHub Actions timeout | `flock` only (prone to orphan processes) |
+| **Merge Philosophy** | **Physical No-Auto-Merge** + Release-Please clean commits | Autonomous land / merge | Can auto-commit / merge if permitted | Often unsafe auto-merge |
+
+These are architecture trade-offs, not benchmarks or claims about correctness for every workflow.
+
+## Why claimd?
+
+A coding agent should not burn tokens while idle, overwrite a developer's commit, retry forever, or merge its own work. `claimd` keeps orchestration deterministic: Python, SQLite, `git`, `gh`, and a headless coding CLI do the work; the model is invoked only when there is a concrete issue or actionable PR feedback.
+
+- **0-token L0 polling:** lease recovery, CI/review aggregation, label transitions, and cleanup are ordinary code.
+- **Human-safe by construction:** assignees yield the worktree; remote human commits are rebased before resume; unexpected SHAs are never overwritten.
+- **Physical no-auto-merge boundary:** workers do not receive merge tooling. Green CI produces a human-review notification, not a merge.
+- **Release-Please native history:** one root-cause `fix:` commit per branch; automated follow-ups use `chore(claimd): ...`.
+- **Small-server friendly:** standard-library Python, local SQLite, per-repository `systemd --user` services, and bounded worker slots.
+
+## Architecture & state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: status:claim-ready
+    Open --> Claimed: atomic SQLite claim / epoch++
+    Claimed --> Warned: 90m soft lease expired
+    Warned --> Claimed: worker makes progress
+    Warned --> Claimed: 30m grace expired / kill old PGID / epoch++
+    Claimed --> NeedsDecision: hard gate 42 or conflict
+    Claimed --> Open: transient failure below circuit breaker
+    Claimed --> Failed: repeated worker failures
+    NeedsDecision --> Claimed: human reply + allow labels + resume
+    Claimed --> PROpened: gates green + safe push + Draft PR
+    PROpened --> Claimed: failed CI or actionable review / warm resume
+    PROpened --> NeedsDecision: review circuit breaker or human assignee
+    PROpened --> Closed: PR merged or closed
+    Failed --> Open: explicit human requeue
+    Closed --> [*]
+```
+
+Every worker receives an isolated git worktree, an epoch, and a worker slot. The slot exports `CLAIMD_WORKER_SLOT`, `CLAIMD_PORT_OFFSET`, and optional slot-expanded `DATABASE_URL` / `TEST_DATABASE_URL` values. POSIX systems use process-group termination; Windows tests and fallback paths use the worker PID.
+
+## 3-minute quickstart
+
+### Install
+
+After the package is published to PyPI:
+
+```bash
+uv tool install claimd
+# or
+pipx install claimd
+```
+
+From a source checkout:
+
+```bash
+python -m pip install -e .
+```
+
+Host prerequisites are Python 3.11+, `git`, an authenticated GitHub CLI (`gh auth login`), and Claude Code (`claude`). No Python runtime package is downloaded by `claimd` itself.
+
+### Initialize a repository
+
+Copy the closest example from [`examples/`](./examples/) to `.claimd.toml`, or generate the commented default:
+
+```bash
+cd /path/to/your/repository
+claimd init --init-labels
+claimd doctor
+claimd run --dry-run
+claimd status
+```
+
+`claimd init` never overwrites an existing config. It idempotently adds `.claimd/`, `.claimd-handoff.md`, and `.claimd-feedback.md` to `.gitignore`. Add `--with-claude-md` to create the agent safety protocol; without that flag, an existing `CLAUDE.md` is updated but a missing one is left alone.
+
+Example status output:
+
+```text
+ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | LEASE_LEFT | BRANCH
+42    | PR_OPENED      | 1     | 0    | -/False   | 51   | 0      | -          | agent/issue-42
+
+Active workers: 0/2 slots; closed tasks: 3
+```
+
+Label an issue `status:claim-ready` to enqueue it. A Draft PR is the normal terminal output; a human always decides whether to merge.
+
+## Dual-machine production guide
+
+Use your laptop for development and a remote Linux host for the deterministic daemon. Both can safely work on the same issue branch.
+
+1. On the server, install `claimd`, authenticate `gh`, and configure Claude Code. Keep API tokens in the server's environment or Claude configuration, never in `.claimd.toml`.
+2. Run `claimd init`, then `claimd doctor` and `claimd run --dry-run` in the target clone.
+3. Generate an independent user service for each repository:
+
+   ```bash
+   claimd install-systemd
+   systemctl --user daemon-reload
+   systemctl --user enable --now claimd-your-repository.service
+   loginctl enable-linger "$USER"
+   journalctl --user -u claimd-your-repository.service -f
+   ```
+
+4. Put `CLAIMD_DB_URL_TEMPLATE` and other secrets in `~/.config/claimd/<slug>.env` (mode `600`). A template such as `.../test_db_{slot}` receives the allocated worker slot.
+5. Use `claimd status` to inspect leases, live workers, slots, PRs, and branches without opening the database.
+
+### Human-Agent Co-Editing Without Overwrites
+
+- **Assignee territory:** with `bot_login = ""`, any assignee makes the issue human-owned. If an assignee appears during execution, `claimd` stops the worker and preserves the worktree as `NeedsDecision`. Set `bot_login` to exempt only your dedicated automation account.
+- **Remote edits:** before `resume_pr` or `resume_decision`, `claimd` fetches the exact issue branch, rebases non-conflicting human commits, injects `git log --stat` into the prompt, and aborts the rebase on conflict.
+- **SHA-anchored push:** normal fast-forward push is attempted first. Only a new-epoch takeover can use `--force-with-lease=refs/heads/<branch>:<expected_sha>`, so an unexpected remote commit is never overwritten.
+
+### Deterministic Hard Gates + Warm `--resume`
+
+The built-in gate checks the diff against `origin/<base_branch>...HEAD`, file count, protected paths, optional Nix hashes, a custom script, tests, and docs checks. Exit `42` suspends the worktree for a human decision; ordinary test failures trigger bounded local retries in the same Claude session. Adding `allow:*` and removing `status:needs-decision` resumes with prior context instead of starting cold.
+
+### 90m Soft Lease + PGID Tree Kill + Epoch Fencing
+
+A claimed issue gets a soft lease and grace period. Before takeover, `claimd` terminates the old worker tree and increments the epoch. Every GitHub write checks the epoch, preventing a stale worker from pushing or commenting after another worker owns the issue.
+
+### Physical No-Auto-Merge & Release-Please Native
+
+The agent is not given `git push`, `gh pr create`, or `gh pr merge`; the outer worker performs only the first two after gates and epoch checks. Merge remains human-only. Commit subjects are normalized so Release Please sees one `fix:` for the root fix and `chore(claimd):` for subsequent automatic work.
+
+## Configuration
+
+`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). See the commented generated file and [`examples/`](./examples/).
+
+## Guardrails & escalation protocol
+
+| Label | Meaning |
+| --- | --- |
+| `status:claim-ready` | Available for atomic claiming; mutually exclusive with `needs_proposal` |
+| `status:claimed` / `status:warned` | Active lease / soft-lease warning |
+| `status:pr-opened` | Draft PR exists; daemon watches CI and reviews |
+| `status:needs-decision` | Worktree preserved for a human decision |
+| `status:failed` | Failure circuit breaker stopped automatic retries |
+| `allow:large-diff` | Exceed `gates.max_changed_files` intentionally |
+| `allow:docs` | Permit configured protected paths |
+| `allow:nix` | Permit a Nix change without a hash update when `nix_hash_check` is enabled |
+| `ci-broken` | Deterministic base-branch CI incident fingerprint |
+
+To resume a suspended issue, reply with the decision, add the required `allow:*` labels, and remove `status:needs-decision`. No automatic transition merges a PR.
+
+## AgentRunner extension point
+
+Claude Code is the default runner. [`src/claimd/runners.py`](./src/claimd/runners.py) defines the small standard-library interface:
+
+```python
+invoke(worktree, prompt, resume_session, env) -> RunnerResult(session_id, summary)
+```
+
+Set `[runner] provider = "claude"` explicitly or leave the default. `codex`, `opencode`, and `custom` are reserved provider names for community adapters; they fail loudly until implemented rather than silently invoking a different tool.
+
+## PyPI Trusted Publishing
+
+Tags matching `v*` run tests, build sdist/wheel, and publish through PyPI OIDC with no stored API token. Before the first tag, configure the repository, `.github/workflows/publish.yml` workflow, environment (if used), and project name in PyPI's Trusted Publishing settings. The workflow grants only `id-token: write` and `contents: read`.
+
+## Development
+
+```bash
+python -m unittest discover -s tests -v
+python -m pip install -e .
+claimd --help
+```
+
+Tests use temporary local Git repositories; no network, real GitHub repository, model invocation, or third-party Python test dependency is required. CI runs Python 3.11–3.13 on Ubuntu and Windows.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

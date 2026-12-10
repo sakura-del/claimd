@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# claimd runtime state — never commit credentials, databases, logs, or handoffs
+.claimd/
+.claimd-handoff.md
+.claimd-feedback.md
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Test and editor artifacts
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+.idea/
+.vscode/

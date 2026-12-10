@@ -1,0 +1,20 @@
+[repo]
+base_branch = "main"
+branch_prefix = "agent/issue-"
+review_bots = ["coderabbitai"]
+
+[daemon]
+max_workers = 2
+
+[gates]
+max_changed_files = 8
+protected_paths = ["docs/", "contracts/"]
+test_cmd = "ruff check . && pytest -q"
+docs_cmd = "alembic check"
+max_local_retries = 2
+
+[isolation]
+port_base = 21000
+# Example only: create isolated dependencies/schema before Claude starts.
+worktree_init_cmd = ""
+# Prefer a server-only CLAIMD_DB_URL_TEMPLATE with a {slot} placeholder.
