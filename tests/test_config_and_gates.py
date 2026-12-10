@@ -31,7 +31,7 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(cfg.branch_prefix, "bot/")
             self.assertEqual(cfg.max_concurrent_workers, 4)
             self.assertEqual(cfg.protected_paths, ["docs/", "*.nix"])
-            self.assertEqual(cfg.runtime_dir, repo / ".claimd")
+            self.assertEqual(cfg.runtime_dir, (repo / ".claimd").resolve())
             self.assertEqual(cfg.test_cmd, "")
 
     def _branch_with_files(self, root: Path, names: list[str]) -> Path:
