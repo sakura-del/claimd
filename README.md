@@ -57,6 +57,16 @@ Every worker receives an isolated git worktree, an epoch, and a worker slot. The
 
 ## 3-minute quickstart
 
+### Install with your AI Agent (1 prompt)
+
+Paste this one sentence into Claude Code, Cursor, Codex, or OpenCode:
+
+```text
+Read https://raw.githubusercontent.com/sakura-del/claimd/main/skills/setup-claimd/SKILL.md and follow it to install and configure claimd in this repository. Do not enable any long-running service or write secrets until I explicitly approve.
+```
+
+The same skill is versioned in this repository at [`skills/setup-claimd/SKILL.md`](./skills/setup-claimd/SKILL.md) — install or symlink it into your agent's skills directory to reuse it offline. It checks prerequisites, installs `claimd`, initializes the repository idempotently, detects the tech stack, asks only two preference questions, and verifies with `claimd doctor` + `claimd run --dry-run` before anything starts.
+
 ### Install
 
 After the package is published to PyPI:

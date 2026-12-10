@@ -23,7 +23,11 @@ from .gh_client import (
 )
 
 def run_cmd(
-    cmd: list[str], cwd: Path, env: dict[str, str] | None = None, check: bool = True
+    cmd: list[str] | str,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    shell: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -34,6 +38,8 @@ def run_cmd(
         errors="replace",
         capture_output=True,
         check=check,
+        shell=shell,
+        stdin=subprocess.DEVNULL,
     )
 
 
