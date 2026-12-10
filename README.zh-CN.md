@@ -57,6 +57,16 @@ stateDiagram-v2
 
 ## 三分钟快速开始
 
+### 用你的 AI Agent 一句话自动安装
+
+把下面这句发给 Claude Code、Cursor、Codex 或 OpenCode：
+
+```text
+读取 https://raw.githubusercontent.com/sakura-del/claimd/main/skills/setup-claimd/SKILL.md 并按其步骤在当前仓库安装和配置 claimd。在我明确同意前，不要启用任何常驻服务，也不要把密钥写入任何文件。
+```
+
+该 Skill 同时随仓库提供：[`skills/setup-claimd/SKILL.md`](./skills/setup-claimd/SKILL.md)，可安装或软链到你的 Agent skills 目录离线复用。它会先检查环境、安装 `claimd`、幂等初始化仓库、自动探测技术栈，只问两个偏好问题，并在真正启动前用 `claimd doctor` + `claimd run --dry-run` 做零副作用验收。
+
 ### 安装
 
 包发布到 PyPI 后：
