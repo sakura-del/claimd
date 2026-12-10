@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from claimd.db import TaskStore, connect_db, ensure_migrations, kill_worker_pgid
 
