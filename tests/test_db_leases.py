@@ -53,6 +53,44 @@ class DatabaseLeaseTests(unittest.TestCase):
             finally:
                 migrated.close()
 
+    def test_reclaim_resets_pr_and_sha_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TaskStore(root / "state.db")
+            try:
+                self.assertIsNotNone(store.try_claim_issue(5, root / "worktrees", [], 60))
+                store.update_fields(
+                    5,
+                    status="CLOSED",
+                    worker_pgid=None,
+                    pr_number=42,
+                    last_handled_sha="deadbeef",
+                    green_notified_sha="deadbeef",
+                    worker_slot=1,
+                )
+                reclaimed = store.try_claim_issue(5, root / "worktrees", [], 60)
+                assert reclaimed is not None
+                self.assertEqual(reclaimed["epoch"], 2)
+                self.assertIsNone(reclaimed["pr_number"])
+                self.assertIsNone(reclaimed["last_handled_sha"])
+                self.assertIsNone(reclaimed["green_notified_sha"])
+                self.assertEqual(reclaimed["worker_slot"], 0)
+                self.assertEqual(reclaimed["fix_rounds"], 0)
+            finally:
+                store.close()
+
+    def test_failed_task_cannot_be_revived_by_stale_epoch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = TaskStore(root / "state.db")
+            try:
+                self.assertIsNotNone(store.try_claim_issue(6, root / "worktrees", [], 60))
+                store.update_fields(6, status="FAILED", worker_pgid=None)
+                self.assertFalse(store.verify_epoch(6, 1))
+                self.assertFalse(store.verify_epoch(6, 2))
+            finally:
+                store.close()
+
     def test_slots_skip_only_live_worker_pids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

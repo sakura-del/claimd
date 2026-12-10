@@ -55,6 +55,9 @@ class Config:
     auto_claim_ci_issues: bool = False
     max_open_ci_issues: int = 3
     mark_pr_ready_on_green: bool = False
+    trusted_users: list[str] = field(default_factory=list)
+    auto_assign_bot: bool = False
+    maintainers: list[str] = field(default_factory=list)
 
     poll_interval_sec: int = 60
     max_concurrent_workers: int = 2
@@ -74,6 +77,7 @@ class Config:
 
     max_changed_files: int = 8
     protected_paths: list[str] = field(default_factory=lambda: ["docs/", "contracts/"])
+    ci_protected_paths: list[str] = field(default_factory=lambda: [".github/"])
     nix_hash_check: bool = False
     test_cmd: str = ""
     docs_cmd: str = ""
@@ -102,6 +106,11 @@ class Config:
     def base_ref(self) -> str:
         return f"origin/{self.base_branch}"
 
+    @property
+    def bot_login(self) -> str:
+        """Preferred alias; ``bot_github_login`` remains the internal field name."""
+        return self.bot_github_login
+
     def ensure_dirs(self) -> None:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.worktree_root.mkdir(parents=True, exist_ok=True)
@@ -119,6 +128,10 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_AUTO_CLAIM_CI_ISSUES": ("auto_claim_ci_issues", "bool"),
     "CLAIMD_MAX_OPEN_CI_ISSUES": ("max_open_ci_issues", "int"),
     "CLAIMD_MARK_PR_READY_ON_GREEN": ("mark_pr_ready_on_green", "bool"),
+    "CLAIMD_TRUSTED_USERS": ("trusted_users", "list"),
+    "CLAIMD_AUTO_ASSIGN_BOT": ("auto_assign_bot", "bool"),
+    "CLAIMD_MAINTAINERS": ("maintainers", "list"),
+    "CLAIMD_CI_LOOKBACK_HOURS": ("ci_lookback_hours", "int"),
     "CLAIMD_POLL_INTERVAL": ("poll_interval_sec", "int"),
     "CLAIMD_MAX_WORKERS": ("max_concurrent_workers", "int"),
     "CLAIMD_LEASE_DURATION_SEC": ("lease_duration_sec", "int"),
@@ -134,6 +147,7 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_CLAUDE_RETRY_BACKOFF": ("claude_retry_backoff_sec", "int"),
     "CLAIMD_MAX_CHANGED_FILES": ("max_changed_files", "int"),
     "CLAIMD_PROTECTED_PATHS": ("protected_paths", "list"),
+    "CLAIMD_CI_PROTECTED_PATHS": ("ci_protected_paths", "list"),
     "CLAIMD_NIX_HASH_CHECK": ("nix_hash_check", "bool"),
     "CLAIMD_TEST_CMD": ("test_cmd", "str"),
     "CLAIMD_DOCS_CMD": ("docs_cmd", "str"),
@@ -169,19 +183,29 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "auto_claim_ci_issues": "auto_claim_ci_issues",
             "max_open_ci_issues": "max_open_ci_issues",
             "mark_pr_ready_on_green": "mark_pr_ready_on_green",
+            "trusted_users": "trusted_users",
+            "auto_assign_bot": "auto_assign_bot",
+            "maintainers": "maintainers",
         },
         "daemon": {
             "poll_interval_sec": "poll_interval_sec", "max_workers": "max_concurrent_workers",
             "lease_duration_sec": "lease_duration_sec", "grace_duration_sec": "grace_duration_sec",
             "pr_debounce_sec": "pr_debounce_sec", "log_retention_days": "log_retention_days",
+            "ci_lookback_hours": "ci_lookback_hours",
+            "max_pr_fix_rounds": "max_pr_fix_rounds",
+            "max_failed_attempts": "max_failed_attempts",
+            "failure_window_hours": "failure_window_hours",
         },
         "claude": {
             "timeout_sec": "claude_timeout_sec", "max_turns": "claude_max_turns",
             "model": "claude_model", "strict_mcp": "claude_strict_mcp",
             "mcp_config": "claude_mcp_config",
+            "invoke_retries": "claude_invoke_retries",
+            "retry_backoff_sec": "claude_retry_backoff_sec",
         },
         "gates": {
             "max_changed_files": "max_changed_files", "protected_paths": "protected_paths",
+            "ci_protected_paths": "ci_protected_paths",
             "nix_hash_check": "nix_hash_check", "test_cmd": "test_cmd", "docs_cmd": "docs_cmd",
             "custom_script": "custom_script", "max_local_retries": "max_local_gate_retries",
         },
@@ -197,10 +221,18 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
                 values[field_name] = section_data[key]
 
     overrides = os.environ if env is None else env
+    explicit_root = repo_root is not None
+    env_has_explicit_root = env is not None and "CLAIMD_REPO_ROOT" in env
     for env_name, (field_name, kind) in _ENV_FIELDS.items():
         if env_name not in overrides:
             continue
+        if env_name == "CLAIMD_REPO_ROOT" and explicit_root and not env_has_explicit_root:
+            # 显式 repo_root 参数优先，避免全局环境变量把调用方目标仓库改掉。
+            continue
         raw = overrides[env_name]
+        if kind in ("int", "bool", "path") and str(raw).strip() == "":
+            # Docker .env 常见空占位：跳过而非 int("") 崩溃。
+            continue
         if kind == "bool":
             values[field_name] = _as_bool(raw)
         elif kind == "int":

@@ -1,0 +1,33 @@
+# claimd daemon for a single repository.
+#
+# IMPORTANT: do NOT bind-mount a host git checkout into /data/repo-base.
+# Worktrees record absolute paths inside .git/worktrees, so a host checkout
+# shared with the container corrupts the host repository state.  The named
+# volumes below keep the clone, its worktrees and the agent home isolated.
+#
+# First boot: set CLAIMD_GITHUB_REPO + GH_TOKEN in .env and claimd clones the
+# repository into the volume.  To build locally instead of pulling the image,
+# replace `image:` with `build: .`.
+services:
+  claimd:
+    image: ghcr.io/sakura-del/claimd:latest
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - claimd-repo-base:/data/repo-base
+      - claimd-worktrees:/data/worktrees
+      - claimd-claude-home:/home/claimd/.claude
+    # No ports are published: claimd only needs outbound HTTPS to GitHub and
+    # the model gateway.  Management is done through `claimd status` and logs.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  claimd-repo-base:
+  claimd-worktrees:
+  claimd-claude-home:

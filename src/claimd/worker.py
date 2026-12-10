@@ -14,6 +14,7 @@ from .gates import run_quality_and_escalation_gates
 from .runners import create_runner
 from .gh_client import (
     extract_allow_flags,
+    format_maintainer_cc,
     get_issue_detail,
     latest_non_bot_comment_ts,
     post_fsm_comment,
@@ -265,8 +266,8 @@ def run_gate_with_retries(
         )
         if session_id and store.verify_epoch(issue_num, epoch):
             store.update_fields(issue_num, session_id=session_id)
-        if last_summary.startswith(("NEEDS_DECISION:", "RELEASED:")):
-            return 42 if last_summary.startswith("NEEDS_DECISION:") else 99, last_summary, session_id, last_summary
+        if last_summary.lstrip().startswith(("NEEDS_DECISION:", "RELEASED:")):
+            return 42 if last_summary.lstrip().startswith("NEEDS_DECISION:") else 99, last_summary, session_id, last_summary
         commit_working_tree_if_dirty(
             wt_path,
             f"chore(claimd): fix local gate checks for #{issue_num} (attempt {attempt + 1})",
@@ -290,7 +291,7 @@ def transition_needs_decision(
     # 普通快进推送 WIP 分支保留现场；远端冲突时绝不覆盖人工提交
     if not skip_push:
         run_cmd(["git", "push", "-u", "origin", branch], cwd=wt_path, check=False)
-    now = int(__import__("time").time())
+    now = int(time.time())
     store.update_fields(issue_num, status="NEEDS_DECISION", worker_pgid=None, needs_decision_at=now)
     set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
     post_fsm_comment(
@@ -298,8 +299,9 @@ def transition_needs_decision(
         issue_num,
         f"⚠️ **触发升级门禁，转人工拍板（`NeedsDecision`）**\n\n```\n{reason[-3000:]}\n```\n\n"
         "👉 **人工处理方式**：\n"
-        "1. 在评论区回复拍板结论，按需打上豁免标签（`allow:large-diff` / `allow:docs` / `allow:nix`）；\n"
-        "2. 移除 `status:needs-decision` 标签，L0 将自动唤醒原会话继续执行。",
+        "1. 在评论区回复拍板结论，按需打上豁免标签（`allow:large-diff` / `allow:docs` / `allow:ci` / `allow:nix`）；\n"
+        "2. 移除 `status:needs-decision` 标签，L0 将自动唤醒原会话继续执行。"
+        + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
         {"event": "needs_decision", "epoch": epoch},
     )
 
@@ -390,7 +392,12 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             )
 
         elif action == "resume_decision":
-            _, human_reply = latest_non_bot_comment_ts(issue_detail)
+            _, human_reply = latest_non_bot_comment_ts(
+                issue_detail,
+                trusted_users=cfg.trusted_users,
+                review_bots=cfg.review_bots,
+                bot_login=cfg.bot_github_login,
+            )
             prompt = (
                 f"人工已完成拍板并移除了 `status:needs-decision`。\n"
                 f"最新人工指示：\n{human_reply or '(无额外文字评论，按最新豁免标签放行)'}\n"
@@ -422,8 +429,8 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
         if session_id:
             store.update_fields(issue_num, session_id=session_id)
 
-        # 检查显式放弃或升级协议头
-        first_line = summary.splitlines()[0].strip() if summary else ""
+        # 检查显式放弃或升级协议头（取首个非空行，容忍前导空白/空行）
+        first_line = next((ln.strip() for ln in summary.splitlines() if ln.strip()), "")
         if first_line.startswith("RELEASED:"):
             transition_released(cfg, store, issue_num, epoch, wt_path, summary)
             return
@@ -461,6 +468,10 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
 
         if gate_code == 42:
             transition_needs_decision(cfg, store, issue_num, epoch, wt_path, branch, gate_out)
+            return
+        if gate_code == 99:
+            # Agent 在门禁重试中主动声明放弃：正常释放，不计入失败熔断。
+            transition_released(cfg, store, issue_num, epoch, wt_path, gate_out)
             return
         if gate_code != 0:
             store.record_worker_failure(issue_num, epoch)
@@ -541,13 +552,27 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
 
     except Exception as exc:
         if store.verify_epoch(issue_num, epoch):
-            store.record_worker_failure(issue_num, epoch)
-            failures = store.count_recent_failures(issue_num, cfg.failure_window_hours)
-            reason = f"Worker 执行异常: {exc}"
-            if failures >= cfg.max_failed_attempts:
-                transition_failed(cfg, store, issue_num, epoch, wt_path, reason)
+            preserve_worktree = action in ("resume_pr", "resume_decision") or bool(task.get("pr_number"))
+            if preserve_worktree:
+                # 已有 PR/恢复会话异常时绝不删 Worktree：保留现场转人工，避免丢失未推送修复。
+                transition_needs_decision(
+                    cfg,
+                    store,
+                    issue_num,
+                    epoch,
+                    wt_path,
+                    branch,
+                    f"Worker 执行异常: {exc}",
+                    skip_push=True,
+                )
             else:
-                transition_released(cfg, store, issue_num, epoch, wt_path, reason)
+                store.record_worker_failure(issue_num, epoch)
+                failures = store.count_recent_failures(issue_num, cfg.failure_window_hours)
+                reason = f"Worker 执行异常: {exc}"
+                if failures >= cfg.max_failed_attempts:
+                    transition_failed(cfg, store, issue_num, epoch, wt_path, reason)
+                else:
+                    transition_released(cfg, store, issue_num, epoch, wt_path, reason)
         raise
 
 

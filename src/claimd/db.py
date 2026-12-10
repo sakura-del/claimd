@@ -137,6 +137,15 @@ class TaskStore:
     def __init__(self, db_path: Path):
         self.conn = connect_db(db_path)
 
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "TaskStore":
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
     def get_task(self, issue_number: int) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT * FROM issue_tasks WHERE issue_number = ?", (issue_number,)
@@ -216,6 +225,10 @@ class TaskStore:
                     session_id = NULL,
                     worktree_path = excluded.worktree_path,
                     branch_name = excluded.branch_name,
+                    pr_number = NULL,
+                    last_handled_sha = NULL,
+                    green_notified_sha = NULL,
+                    worker_slot = 0,
                     fix_rounds = 0,
                     allow_flags = excluded.allow_flags,
                     claimed_at = excluded.claimed_at,
@@ -248,7 +261,7 @@ class TaskStore:
             return False
         return (
             task["epoch"] == expected_epoch
-            and task["status"] not in ("RELEASED", "CLOSED")
+            and task["status"] not in ("RELEASED", "CLOSED", "FAILED")
         )
 
     def update_fields(self, issue_number: int, **fields: Any) -> None:

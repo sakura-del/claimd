@@ -86,8 +86,8 @@ class ClaudeRunner:
             cmd.extend(["--allowedTools", tool])
         # Permit the repository's exact deterministic checks without allowing git push/PR writes.
         for gate_command in (cfg.test_cmd, cfg.docs_cmd, cfg.custom_script):
-            if gate_command:
-                cmd.extend(["--allowedTools", f"Bash({gate_command}:*)"])
+            if gate_command.strip():
+                cmd.extend(["--allowedTools", f"Bash({gate_command.strip()}:*)"])
         if cfg.claude_model:
             cmd.extend(["--model", cfg.claude_model])
         if resume_session:
@@ -114,7 +114,14 @@ class ClaudeRunner:
                 part.strip() for part in (result.stderr, result.stdout) if part and part.strip()
             )
             raise RuntimeError(f"claude exited {result.returncode}: {detail[-4000:]}")
-        payload = json.loads(result.stdout)
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "claude returned non-JSON output "
+                f"(exit={result.returncode}): stdout={result.stdout[-1000:]!r} "
+                f"stderr={result.stderr[-1000:]!r}"
+            ) from exc
         return RunnerResult(payload.get("session_id"), payload.get("result", "").strip())
 
 
@@ -123,5 +130,5 @@ def create_runner(cfg: Config) -> AgentRunner:
         return ClaudeRunner(cfg)
     raise ValueError(
         f"Unsupported runner provider {cfg.runner_provider!r}; "
-        "v0.1.0 ships Claude Code, with codex/opencode/custom reserved for adapters"
+        "claimd ships Claude Code, with codex/opencode/custom reserved for adapters"
     )
