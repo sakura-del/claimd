@@ -89,6 +89,12 @@ claimd status
 
 `claimd init` never overwrites an existing config. It idempotently adds `.claimd/`, `.claimd-handoff.md`, and `.claimd-feedback.md` to `.gitignore`. Add `--with-claude-md` to create the agent safety protocol; without that flag, an existing `CLAUDE.md` is updated but a missing one is left alone.
 
+Add `--with-templates` to drop in community-facing GitHub issue forms, a PR template, and CODEOWNERS. Bug and feature forms start at `status:triage` — automation never claims an untriaged report, so prompt-injection text in a public issue cannot reach the agent before a maintainer promotes it:
+
+```bash
+claimd init --with-templates   # writes .github/ISSUE_TEMPLATE/*, PULL_REQUEST_TEMPLATE.md, CODEOWNERS
+```
+
 Example status output:
 
 ```text
@@ -124,10 +130,13 @@ Use your laptop for development and a remote Linux host for the deterministic da
 - **Assignee territory:** with `bot_login = ""`, any assignee makes the issue human-owned. If an assignee appears during execution, `claimd` stops the worker and preserves the worktree as `NeedsDecision`. Set `bot_login` to exempt only your dedicated automation account.
 - **Remote edits:** before `resume_pr` or `resume_decision`, `claimd` fetches the exact issue branch, rebases non-conflicting human commits, injects `git log --stat` into the prompt, and aborts the rebase on conflict.
 - **SHA-anchored push:** normal fast-forward push is attempted first. Only a new-epoch takeover can use `--force-with-lease=refs/heads/<branch>:<expected_sha>`, so an unexpected remote commit is never overwritten.
+- **No prompt injection:** an issue comment only counts as a human decision when `authorAssociation` is `OWNER`, `MEMBER`, or `COLLABORATOR`, when the author is listed in `trusted_users`, or when it comes from a configured review bot. Strangers' comments and outsider review threads are ignored entirely.
 
 ### Deterministic Hard Gates + Warm `--resume`
 
-The built-in gate checks the diff against `origin/<base_branch>...HEAD`, file count, protected paths, optional Nix hashes, a custom script, tests, and docs checks. Exit `42` suspends the worktree for a human decision; ordinary test failures trigger bounded local retries in the same Claude session. Adding `allow:*` and removing `status:needs-decision` resumes with prior context instead of starting cold.
+The built-in gate checks the diff against `origin/<base_branch>...HEAD`, file count, protected paths, CI-workflow paths, optional Nix hashes, a custom script, tests, and docs checks. Exit `42` suspends the worktree for a human decision; ordinary test failures trigger bounded local retries in the same Claude session. Adding `allow:*` and removing `status:needs-decision` resumes with prior context instead of starting cold.
+
+`.github/` is protected independently: `allow:docs` does not cover it, only `allow:ci` does, so workflow and action changes always require an explicit human exemption.
 
 ### 90m Soft Lease + PGID Tree Kill + Epoch Fencing
 
@@ -137,9 +146,30 @@ A claimed issue gets a soft lease and grace period. Before takeover, `claimd` te
 
 The agent is not given `git push`, `gh pr create`, or `gh pr merge`; the outer worker performs only the first two after gates and epoch checks. Merge remains human-only. Commit subjects are normalized so Release Please sees one `fix:` for the root fix and `chore(claimd):` for subsequent automatic work.
 
+## Docker Compose
+
+For a self-contained daemon host, use the published image:
+
+```bash
+cp examples/docker.env.example .env   # set CLAIMD_GITHUB_REPO, GH_TOKEN, model credentials
+docker compose up -d
+docker compose logs -f claimd
+```
+
+The compose file uses **named volumes** for the clone, worktrees, and the agent home. Never bind-mount a host checkout into `/data/repo-base`: worktree metadata stores absolute paths and sharing it corrupts the host repository. To add a toolchain (Go, Rust, ...), overlay the image:
+
+```dockerfile
+FROM ghcr.io/sakura-del/claimd:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*
+USER claimd
+```
+
+Tags `v*` publish `ghcr.io/sakura-del/claimd:latest`, `:<tag>`, and `:<major.minor>` via the `docker.yml` workflow; every pull request builds the image and runs a container smoke test (uid 1000, `claimd`, `git`, `gh`, `claude`, and `tini` all working).
+
 ## Configuration
 
-`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). See the commented generated file and [`examples/`](./examples/).
+`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. See the commented generated file and [`examples/`](./examples/).
 
 ## Guardrails & escalation protocol
 
@@ -152,6 +182,7 @@ The agent is not given `git push`, `gh pr create`, or `gh pr merge`; the outer w
 | `status:failed` | Failure circuit breaker stopped automatic retries |
 | `allow:large-diff` | Exceed `gates.max_changed_files` intentionally |
 | `allow:docs` | Permit configured protected paths |
+| `allow:ci` | Permit `.github/` workflow or action changes (`allow:docs` does **not** cover them) |
 | `allow:nix` | Permit a Nix change without a hash update when `nix_hash_check` is enabled |
 | `ci-broken` | Deterministic base-branch CI incident fingerprint |
 

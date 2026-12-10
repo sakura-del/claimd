@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -14,18 +15,22 @@ from pathlib import Path
 from . import __version__
 from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive
-from .gh_client import ensure_labels
+from .gh_client import ensure_labels, get_authenticated_login
+from .templates import write_github_templates
 
 
-CONFIG_TEMPLATE = '''# claimd v0.1.0 — safe defaults; all values can use CLAIMD_* environment overrides.
+CONFIG_TEMPLATE = '''# claimd v0.2.0 — safe defaults; all values can use CLAIMD_* environment overrides.
 [repo]
 base_branch = "main"
 branch_prefix = "agent/issue-"
-bot_login = ""  # Empty: every assignee is treated as a human territory owner.
+bot_login = ""  # Independent machine user; empty = treat every assignee as human.
 review_bots = ["coderabbitai"]
 auto_claim_ci_issues = false
 max_open_ci_issues = 3
 mark_pr_ready_on_green = false
+auto_assign_bot = false  # Assign claimed issues to bot_login (proves automation ownership).
+maintainers = []  # Reviewers requested on green PRs; cc'd on escalations.
+trusted_users = []  # Extra trusted logins allowed past authorAssociation filtering.
 
 [daemon]
 poll_interval_sec = 60
@@ -33,12 +38,18 @@ max_workers = 2
 lease_duration_sec = 5400
 grace_duration_sec = 1800
 pr_debounce_sec = 240
+ci_lookback_hours = 72
+max_pr_fix_rounds = 3
+max_failed_attempts = 3
+failure_window_hours = 6
 log_retention_days = 14
 
 [claude]
 timeout_sec = 5100
 max_turns = 45
 model = ""
+invoke_retries = 2  # Retries for transient gateway failures (ECONNRESET, etc.).
+retry_backoff_sec = 30
 strict_mcp = true
 mcp_config = ""
 
@@ -48,6 +59,7 @@ provider = "claude"  # Extension point: codex / opencode / custom.
 [gates]
 max_changed_files = 8
 protected_paths = ["docs/", "contracts/"]
+ci_protected_paths = [".github/"]  # Hard block: needs explicit allow:ci.
 nix_hash_check = false
 test_cmd = ""  # Example: "pytest -q" or "go test -race ./..."
 docs_cmd = ""
@@ -131,6 +143,22 @@ def command_init(args: argparse.Namespace) -> int:
     if args.init_labels:
         ensure_labels(cfg.repo_root)
         print("[OK] GitHub status/allow/ci-broken labels initialized")
+
+    if args.with_templates:
+        owner_repo = ""
+        if shutil.which("gh"):
+            repo_view = _run(["gh", "repo", "view", "--json", "owner,name"], cwd=cfg.repo_root)
+            if repo_view.returncode == 0:
+                try:
+                    data = json.loads(repo_view.stdout)
+                    owner_repo = f"{data['owner']['login']}/{data['name']}"
+                except Exception:
+                    owner_repo = ""
+        for status, path in write_github_templates(
+            cfg.repo_root, owner_repo=owner_repo, maintainers=cfg.maintainers
+        ):
+            print(f"[{status}] {path.relative_to(cfg.repo_root)}")
+
     print(f"Next: claimd -C {cfg.repo_root} doctor")
     return 0
 
@@ -177,6 +205,43 @@ def command_doctor(args: argparse.Namespace) -> int:
         detail = linger.stdout.strip() or linger.stderr.strip()
         _check(results, "OK" if detail == "Linger=yes" else "WARN", "systemd Linger", detail or "unknown")
 
+    if cfg is not None and shutil.which("gh"):
+        gh_login = get_authenticated_login(repo)
+        bot_login = cfg.bot_github_login.strip().lstrip("@")
+        maintainers = {
+            item.strip().lstrip("@").lower() for item in cfg.maintainers if item.strip()
+        }
+        if not bot_login:
+            _check(
+                results,
+                "WARN",
+                "Bot identity",
+                "bot_login is empty: a personal account cannot approve/review its own PRs "
+                "and comments send no notification; use an independent machine user",
+            )
+        elif gh_login and gh_login.lower() != bot_login.lower():
+            _check(
+                results,
+                "WARN",
+                "Bot identity",
+                f"gh is logged in as @{gh_login}, but bot_login=@{bot_login}",
+            )
+        elif gh_login and gh_login.lower() in maintainers:
+            _check(
+                results,
+                "WARN",
+                "Bot identity",
+                f"@{gh_login} is both bot_login and a maintainer; GitHub cannot cc or "
+                "self-review, so route reviews to a human maintainer",
+            )
+        else:
+            _check(
+                results,
+                "OK",
+                "Bot identity",
+                f"independent machine user @{gh_login or bot_login} isolated from maintainers",
+            )
+
     return 1 if any(level == "FAIL" for level, _, _ in results) else 0
 
 
@@ -193,27 +258,30 @@ def command_status(args: argparse.Namespace) -> int:
         print(f"No claimd tasks yet ({cfg.db_path} does not exist).")
         return 0
     store = TaskStore(cfg.db_path)
-    rows = store.conn.execute("SELECT * FROM issue_tasks ORDER BY updated_at DESC").fetchall()
-    if not rows:
-        print("No claimd tasks yet.")
+    try:
+        rows = store.conn.execute("SELECT * FROM issue_tasks ORDER BY updated_at DESC").fetchall()
+        if not rows:
+            print("No claimd tasks yet.")
+            return 0
+        print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | LEASE_LEFT | BRANCH")
+        print("------+----------------+-------+------+-----------+------+--------+------------+-------")
+        active = 0
+        closed = 0
+        for row in rows:
+            pid = row["worker_pgid"]
+            alive = is_pgid_alive(pid)
+            active += int(alive)
+            closed += int(row["status"] == "CLOSED")
+            print(
+                f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
+                f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
+                f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
+                f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"
+            )
+        print(f"\nActive workers: {active}/{cfg.max_concurrent_workers} slots; closed tasks: {closed}")
         return 0
-    print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | LEASE_LEFT | BRANCH")
-    print("------+----------------+-------+------+-----------+------+--------+------------+-------")
-    active = 0
-    closed = 0
-    for row in rows:
-        pid = row["worker_pgid"]
-        alive = is_pgid_alive(pid)
-        active += int(alive)
-        closed += int(row["status"] == "CLOSED")
-        print(
-            f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
-            f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
-            f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
-            f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"
-        )
-    print(f"\nActive workers: {active}/{cfg.max_concurrent_workers} slots; closed tasks: {closed}")
-    return 0
+    finally:
+        store.close()
 
 
 def command_run(args: argparse.Namespace) -> int:
@@ -326,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="initialize a target repository")
     init.add_argument("--init-labels", action="store_true")
     init.add_argument("--with-claude-md", action="store_true")
+    init.add_argument("--with-templates", action="store_true", help="write .github collaboration templates")
     init.set_defaults(handler=command_init)
 
     doctor = sub.add_parser("doctor", help="check local and repository prerequisites")
@@ -350,7 +419,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # run/daemon construct Config internally; propagate -C to that boundary.
-    os.environ["CLAIMD_REPO_ROOT"] = str(args.repo)
+    # Resolve once here so relative -C paths are not re-joined against worker cwd.
+    os.environ["CLAIMD_REPO_ROOT"] = str(Path(args.repo).expanduser().resolve())
     return int(args.handler(args))
 
 

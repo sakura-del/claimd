@@ -11,9 +11,11 @@ from pathlib import Path
 from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive, kill_worker_pgid
 from .gh_client import (
+    assign_issue,
     count_open_ci_issues,
     ensure_labels,
     extract_allow_flags,
+    format_maintainer_cc,
     has_human_assignee,
     fetch_failed_check_logs,
     fetch_failed_run_tail,
@@ -24,6 +26,7 @@ from .gh_client import (
     list_failed_base_runs,
     parse_iso_ts,
     post_fsm_comment,
+    request_pr_reviewers,
     run_gh,
     set_issue_status_label,
 )
@@ -56,36 +59,45 @@ def prepare_fresh_worktree(
     )
     if cfg.worktree_init_cmd:
         run_cmd(
-            ["bash", "-c", cfg.worktree_init_cmd],
+            cfg.worktree_init_cmd,
             cwd=wt_path,
             env=build_headless_env(cfg, slot),
+            shell=True,
         )
     return slot
 
 
-def spawn_worker(cfg: Config, store: TaskStore, issue_num: int, epoch: int, action: str) -> None:
-    slot = store.allocate_worker_slot(cfg.max_concurrent_workers)
+def spawn_worker(
+    cfg: Config,
+    store: TaskStore,
+    issue_num: int,
+    epoch: int,
+    action: str,
+    slot: int | None = None,
+) -> None:
+    if slot is None:
+        slot = store.allocate_worker_slot(cfg.max_concurrent_workers)
     store.update_fields(issue_num, worker_slot=slot)
     log_path = cfg.logs_dir / f"issue-{issue_num}-e{epoch}-{action}.log"
-    log_fh = open(log_path, "a", encoding="utf-8")
     popen_kwargs: dict[str, int | bool] = (
         {"start_new_session": True}
         if os.name != "nt"
         else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     )
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m", "claimd.worker",
-            "--action", action,
-            "--issue", str(issue_num),
-            "--epoch", str(epoch),
-        ],
-        cwd=cfg.repo_root,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        **popen_kwargs,
-    )
+    with open(log_path, "a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m", "claimd.worker",
+                "--action", action,
+                "--issue", str(issue_num),
+                "--epoch", str(epoch),
+            ],
+            cwd=cfg.repo_root,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
     store.update_fields(issue_num, worker_pgid=proc.pid, worker_slot=slot)
     log.info("Spawned worker action=%s issue=#%d epoch=%d pgid=%d", action, issue_num, epoch, proc.pid)
 
@@ -244,7 +256,12 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
             continue
 
         commit_ts = get_worktree_last_activity_ts(wt_path)
-        comment_ts, _ = latest_non_bot_comment_ts(detail)
+        comment_ts, _ = latest_non_bot_comment_ts(
+            detail,
+            trusted_users=cfg.trusted_users,
+            review_bots=cfg.review_bots,
+            bot_login=cfg.bot_github_login,
+        )
         latest_activity = max(commit_ts, comment_ts)
 
         if t["status"] == "CLAIMED":
@@ -298,7 +315,7 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
 
                 kill_worker_pgid(t["worker_pgid"])
                 new_wt = (cfg.worktree_root / f"issue-{issue_num}-e{new_epoch}").resolve()
-                prepare_fresh_worktree(cfg, store, issue_num, new_wt, t["branch_name"])
+                slot = prepare_fresh_worktree(cfg, store, issue_num, new_wt, t["branch_name"])
 
                 labels = [lb["name"] for lb in detail.get("labels", [])]
                 store.update_fields(
@@ -321,7 +338,7 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
                     f"⚡ **宽限期超时未响应，已终止旧会话并启动新会话接管（`epoch={new_epoch}`）**。",
                     {"event": "takeover", "epoch": new_epoch},
                 )
-                spawn_worker(cfg, store, issue_num, new_epoch, action="fix")
+                spawn_worker(cfg, store, issue_num, new_epoch, action="fix", slot=slot)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +369,13 @@ def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) ->
             continue
 
         if wt_path.exists():
+            if store.count_running_workers() >= cfg.max_concurrent_workers:
+                log.info(
+                    "All %d worker slots busy; deferring decision resume for issue #%d",
+                    cfg.max_concurrent_workers,
+                    issue_num,
+                )
+                break
             allow_flags = extract_allow_flags(labels)
             store.update_fields(
                 issue_num,
@@ -390,7 +414,12 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
             pause_for_human_takeover(cfg, store, t, detail, dry_run)
             continue
 
-        pr_info = inspect_pr_status(cfg.repo_root, pr_num, cfg.review_bots)
+        pr_info = inspect_pr_status(
+            cfg.repo_root,
+            pr_num,
+            cfg.review_bots,
+            trusted_users=cfg.trusted_users,
+        )
 
         # PR 已合并或关闭 -> 回收 Worktree 并标记 Closed
         if pr_info["state"] in ("MERGED", "CLOSED"):
@@ -425,10 +454,15 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
                 if cfg.mark_pr_ready_on_green and pr_info["is_draft"]:
                     run_gh(["pr", "ready", str(pr_num)], cwd=cfg.repo_root, check=False)
                 if t["green_notified_sha"] != head_sha:
+                    if cfg.maintainers:
+                        request_pr_reviewers(
+                            cfg.repo_root, pr_num, cfg.maintainers, cfg.bot_github_login
+                        )
                     post_fsm_comment(
                         cfg.repo_root,
                         issue_num,
-                        f"✅ **PR #{pr_num}（`{head_sha[:8]}`）CI 全绿且无待修复评审意见**，请人工 Review 并 Merge（系统严格禁止自动合入）。",
+                        f"✅ **PR #{pr_num}（`{head_sha[:8]}`）CI 全绿且无待修复评审意见**，请人工 Review 并 Merge（系统严格禁止自动合入）。"
+                        + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
                         {"event": "ready_for_human_merge", "pr": pr_num, "sha": head_sha},
                     )
             continue
@@ -448,13 +482,45 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
                 post_fsm_comment(
                     cfg.repo_root,
                     issue_num,
-                    f"🛑 **PR #{pr_num} 连续 {cfg.max_pr_fix_rounds} 轮自动修复仍未全绿，触发熔断转 `NeedsDecision`**，请人工介入指导。",
+                    f"🛑 **PR #{pr_num} 连续 {cfg.max_pr_fix_rounds} 轮自动修复仍未全绿，触发熔断转 `NeedsDecision`**，请人工介入指导。"
+                    + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
                     {"event": "pr_fix_circuit_break", "pr": pr_num, "rounds": t["fix_rounds"]},
                 )
             continue
 
         if dry_run:
             log.info("[DryRun] Would wake session for PR #%d round %d", pr_num, next_round)
+            continue
+
+        if store.count_running_workers() >= cfg.max_concurrent_workers:
+            log.info(
+                "All %d worker slots busy; deferring PR #%d fix round",
+                cfg.max_concurrent_workers,
+                pr_num,
+            )
+            break
+
+        if not wt_path.exists():
+            log.warning(
+                "Worktree missing for PR #%d (issue #%d); escalating without deleting anything",
+                pr_num,
+                issue_num,
+            )
+            store.update_fields(
+                issue_num,
+                status="NEEDS_DECISION",
+                last_handled_sha=head_sha,
+                needs_decision_at=now,
+            )
+            set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
+            post_fsm_comment(
+                cfg.repo_root,
+                issue_num,
+                f"⚠️ **PR #{pr_num} 需要第 {next_round} 轮修复，但本地 Worktree 已丢失**。"
+                "已转 `NeedsDecision` 保留 PR 现状；请人工检查或移除 `status:needs-decision` 重建 Worktree。"
+                + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
+                {"event": "worktree_missing", "pr": pr_num},
+            )
             continue
 
         # 聚合 CI 报错日志与 CodeRabbit 评审详情写入 Worktree，唤醒原会话复用 Cache 修复
@@ -515,8 +581,22 @@ def scan_claimable_issues(cfg: Config, store: TaskStore, dry_run: bool = False) 
             continue
 
         wt_path = Path(claimed["worktree_path"])
-        prepare_fresh_worktree(cfg, store, issue_num, wt_path, claimed["branch_name"])
+        try:
+            slot = prepare_fresh_worktree(cfg, store, issue_num, wt_path, claimed["branch_name"])
+        except Exception as exc:
+            # Worktree 创建失败（如 git fetch 瞬断）不能把任务空悬到租约超时。
+            log.warning("Failed to prepare worktree for issue #%d: %s", issue_num, exc)
+            store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
+            post_fsm_comment(
+                cfg.repo_root,
+                issue_num,
+                f"⚠️ **Worktree 创建失败，任务已退回待认领池**：{exc}",
+                {"event": "released", "epoch": claimed["epoch"], "reason": "worktree_prepare_failed"},
+            )
+            continue
         set_issue_status_label(cfg.repo_root, issue_num, "status:claimed", labels)
+        if cfg.auto_assign_bot and cfg.bot_github_login.strip():
+            assign_issue(cfg.repo_root, issue_num, cfg.bot_github_login)
         post_fsm_comment(
             cfg.repo_root,
             issue_num,
@@ -527,7 +607,7 @@ def scan_claimable_issues(cfg: Config, store: TaskStore, dry_run: bool = False) 
                 "lease_until": claimed["lease_until"],
             },
         )
-        spawn_worker(cfg, store, issue_num, claimed["epoch"], action="fix")
+        spawn_worker(cfg, store, issue_num, claimed["epoch"], action="fix", slot=slot)
         available_slots -= 1
 
 

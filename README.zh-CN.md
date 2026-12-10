@@ -89,6 +89,12 @@ claimd status
 
 `claimd init` 不覆盖已有配置，并幂等向 `.gitignore` 添加 `.claimd/`、`.claimd-handoff.md` 和 `.claimd-feedback.md`。使用 `--with-claude-md` 才会创建 Agent 安全协议文件；不加该参数时只更新已存在的 `CLAUDE.md`。
 
+加 `--with-templates` 会写入面向社区的 Issue 表单、PR 模板和 CODEOWNERS。Bug/Feature 表单默认只打 `status:triage`，自动化不会认领未分诊的报告，因此公开 Issue 里的提示词注入文本不会直接进入 Agent：
+
+```bash
+claimd init --with-templates   # 写入 .github/ISSUE_TEMPLATE/*、PULL_REQUEST_TEMPLATE.md、CODEOWNERS
+```
+
 状态输出示例：
 
 ```text
@@ -124,10 +130,13 @@ Active workers: 0/2 slots; closed tasks: 3
 - **Assignee 领地**：`bot_login = ""` 时，任何 Assignee 都代表人工接管。执行中新增 Assignee 会杀停 Worker，并以 `NeedsDecision` 保留 Worktree。设置 `bot_login` 只能豁免指定自动化账号。
 - **远端人工提交**：`resume_pr` / `resume_decision` 前精确 fetch Issue 分支，非冲突提交自动 Rebase，并把 `git log --stat` 注入 Prompt；冲突立即 `rebase --abort` 并挂起。
 - **SHA 锚定推送**：始终先尝试普通快进 Push；只有新 epoch 接管可使用 `--force-with-lease=refs/heads/<branch>:<expected_sha>`，不会覆盖意外出现的远端提交。
+- **防提示词注入**：Issue 评论只有在 `authorAssociation` 为 `OWNER`/`MEMBER`/`COLLABORATOR`、作者在 `trusted_users` 中、或来自配置的 Review Bot 时才算人工指令；陌生人评论与外部 Review Thread 整条忽略。
 
 ### 确定性硬门禁 + 热 `--resume`
 
-内置门禁检查 `origin/<base_branch>...HEAD` 差异、文件数、保护路径、可选 Nix hash、自定义脚本、测试和文档命令。退出 `42` 保留现场等待人工；普通测试失败只做有限次数的同会话重试。人工添加 `allow:*` 并移除 `status:needs-decision` 后，从原会话继续，不丢前序上下文。
+内置门禁检查 `origin/<base_branch>...HEAD` 差异、文件数、保护路径、CI 工作流路径、可选 Nix hash、自定义脚本、测试和文档命令。退出 `42` 保留现场等待人工；普通测试失败只做有限次数的同会话重试。人工添加 `allow:*` 并移除 `status:needs-decision` 后，从原会话继续，不丢前序上下文。
+
+`.github/` 单独硬保护：`allow:docs` 不能放行，只有显式 `allow:ci` 才可越过，确保工作流与 Action 改动必须人工豁免。
 
 ### 90 分钟软租约 + PGID 进程树杀停 + Epoch 隔离
 
@@ -137,9 +146,30 @@ Active workers: 0/2 slots; closed tasks: 3
 
 Agent 没有 `git push`、`gh pr create` 或 `gh pr merge` 权限；外层 Worker 只在门禁与 epoch 校验后执行前两项。合并只能由人完成。提交标题规范化为一条 `fix:` 加后续 `chore(claimd):`，保持 Release Please CHANGELOG 干净。
 
+## Docker Compose 部署
+
+需要独立常驻主机时，直接使用官方镜像：
+
+```bash
+cp examples/docker.env.example .env   # 填 CLAIMD_GITHUB_REPO、GH_TOKEN、模型凭证
+docker compose up -d
+docker compose logs -f claimd
+```
+
+compose 使用**命名卷**保存 clone、Worktree 和 Agent home。严禁把宿主机 Git 仓库目录 bind mount 到 `/data/repo-base`：Worktree 元数据记录绝对路径，共享会破坏宿主机仓库。需要额外工具链（Go、Rust 等）时叠加镜像：
+
+```dockerfile
+FROM ghcr.io/sakura-del/claimd:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*
+USER claimd
+```
+
+`v*` Tag 通过 `docker.yml` 发布 `ghcr.io/sakura-del/claimd:latest`、`:<tag>` 和 `:<major.minor>`；每个 PR 都会构建镜像并跑容器冒烟（uid 1000，`claimd`/`git`/`gh`/`claude`/`tini` 均可用）。
+
 ## 配置说明
 
-`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
+`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
 
 ## 护栏与升级协议
 
@@ -152,6 +182,7 @@ Agent 没有 `git push`、`gh pr create` 或 `gh pr merge` 权限；外层 Worke
 | `status:failed` | 失败熔断，停止自动重试 |
 | `allow:large-diff` | 有意超过 `gates.max_changed_files` |
 | `allow:docs` | 允许修改配置的保护路径 |
+| `allow:ci` | 允许修改 `.github/` 工作流或 Action（`allow:docs` **不能**代替） |
 | `allow:nix` | 开启 Nix 检查时，允许无 hash 更新的 Nix 修改 |
 | `ci-broken` | 基准分支 CI 失败的确定性指纹事件 |
 

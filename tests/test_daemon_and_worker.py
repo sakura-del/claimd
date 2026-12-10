@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+import unittest
+import shutil
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from claimd import daemon, worker
+from claimd.config import load_config
+from claimd.db import TaskStore
+
+
+def _open_pr_info(head_sha: str, *, failed: bool = False) -> dict:
+    return {
+        "state": "OPEN",
+        "is_draft": True,
+        "url": "https://example.invalid/pr",
+        "head_sha": head_sha,
+        "pushed_ts": int(time.time()) - 10,
+        "checks_pending": False,
+        "failed_checks": [{"name": "ci", "url": ""}] if failed else [],
+        "review_bots_seen_head": True,
+        "actionable_feedback": [],
+    }
+
+
+class DaemonCollabTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _pr_task(self, issue_num: int, worktree: Path, pr_number: int) -> None:
+        claimed = self.store.try_claim_issue(issue_num, self.root / "wts", [], 60)
+        assert claimed is not None
+        worktree.mkdir(parents=True, exist_ok=True)
+        self.store.update_fields(
+            issue_num,
+            status="PR_OPENED",
+            pr_number=pr_number,
+            worktree_path=str(worktree),
+            worker_pgid=None,
+        )
+
+    def test_auto_assign_bot_on_claim(self) -> None:
+        object.__setattr__(self.cfg, "auto_assign_bot", True)
+        object.__setattr__(self.cfg, "bot_github_login", "claimd-bot")
+        candidates = [{"number": 11, "title": "x", "labels": [], "assignees": []}]
+        with patch.object(daemon, "list_claim_ready_issues", return_value=candidates), \
+                patch.object(daemon, "prepare_fresh_worktree", return_value=0), \
+                patch.object(daemon, "spawn_worker") as spawn, \
+                patch.object(daemon, "assign_issue") as assign, \
+                patch.object(daemon, "set_issue_status_label"), \
+                patch.object(daemon, "post_fsm_comment"):
+            daemon.scan_claimable_issues(self.cfg, self.store)
+        assign.assert_called_once_with(self.cfg.repo_root, 11, "claimd-bot")
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs.get("slot"), 0)
+
+    def test_worktree_failure_rolls_back_to_released(self) -> None:
+        candidates = [{"number": 12, "title": "x", "labels": [], "assignees": []}]
+        comments: list[str] = []
+        with patch.object(daemon, "list_claim_ready_issues", return_value=candidates), \
+                patch.object(daemon, "prepare_fresh_worktree", side_effect=RuntimeError("fetch failed")), \
+                patch.object(daemon, "spawn_worker") as spawn, \
+                patch.object(daemon, "set_issue_status_label"), \
+                patch.object(daemon, "post_fsm_comment", side_effect=lambda *a, **k: comments.append(a[2])):
+            daemon.scan_claimable_issues(self.cfg, self.store)
+        spawn.assert_not_called()
+        task = self.store.get_task(12)
+        assert task is not None
+        self.assertEqual(task["status"], "RELEASED")
+        self.assertTrue(any("Worktree 创建失败" in body for body in comments))
+
+    def test_green_pr_requests_maintainers_and_cc(self) -> None:
+        object.__setattr__(self.cfg, "maintainers", ["alice"])
+        object.__setattr__(self.cfg, "bot_github_login", "claimd-bot")
+        self._pr_task(21, self.root / "wt21", 55)
+        comments: list[str] = []
+        with patch.object(daemon, "get_issue_detail",
+                          return_value={"state": "OPEN", "assignees": [], "labels": []}), \
+                patch.object(daemon, "pause_for_human_takeover", return_value=False), \
+                patch.object(daemon, "inspect_pr_status", return_value=_open_pr_info("sha1")), \
+                patch.object(daemon, "request_pr_reviewers") as reviewers, \
+                patch.object(daemon, "set_issue_status_label"), \
+                patch.object(daemon, "run_gh"), \
+                patch.object(daemon, "post_fsm_comment",
+                             side_effect=lambda *a, **k: comments.append(a[2])):
+            daemon.scan_open_prs(self.cfg, self.store)
+        reviewers.assert_called_once_with(self.cfg.repo_root, 55, ["alice"], "claimd-bot")
+        self.assertTrue(any("cc @alice" in body for body in comments))
+
+    def test_missing_worktree_escalates_without_crash(self) -> None:
+        worktree = self.root / "wt22"
+        self._pr_task(22, worktree, 56)
+        shutil.rmtree(worktree)
+        comments: list[str] = []
+        with patch.object(daemon, "get_issue_detail",
+                          return_value={"state": "OPEN", "assignees": [], "labels": []}), \
+                patch.object(daemon, "pause_for_human_takeover", return_value=False), \
+                patch.object(daemon, "inspect_pr_status",
+                             return_value=_open_pr_info("sha2", failed=True)), \
+                patch.object(daemon, "spawn_worker") as spawn, \
+                patch.object(daemon, "set_issue_status_label"), \
+                patch.object(daemon, "run_gh"), \
+                patch.object(daemon, "fetch_failed_check_logs", return_value="log"), \
+                patch.object(daemon, "post_fsm_comment",
+                             side_effect=lambda *a, **k: comments.append(a[2])):
+            daemon.scan_open_prs(self.cfg, self.store)
+        spawn.assert_not_called()
+        task = self.store.get_task(22)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        self.assertTrue(any("Worktree 已丢失" in body for body in comments))
+
+    def test_decision_resume_respects_slot_limit(self) -> None:
+        claimed = self.store.try_claim_issue(31, self.root / "wts", [], 60)
+        assert claimed is not None
+        wt = self.root / "wt31"
+        wt.mkdir()
+        self.store.update_fields(
+            31, status="NEEDS_DECISION", worktree_path=str(wt), worker_pgid=None
+        )
+        with patch.object(daemon, "get_issue_detail",
+                          return_value={"state": "OPEN", "assignees": [], "labels": []}), \
+                patch.object(daemon, "has_human_assignee", return_value=False), \
+                patch.object(self.store, "count_running_workers",
+                             return_value=self.cfg.max_concurrent_workers), \
+                patch.object(daemon, "spawn_worker") as spawn, \
+                patch.object(daemon, "set_issue_status_label"), \
+                patch.object(daemon, "post_fsm_comment"):
+            daemon.scan_needs_decision(self.cfg, self.store)
+        spawn.assert_not_called()
+        task = self.store.get_task(31)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+
+
+class WorkerFailureHandlingTests(unittest.TestCase):
+    def test_gate_released_is_reported_as_99(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(41, root / "wts", [], 60)
+                assert claimed is not None
+                with patch.object(worker, "run_quality_and_escalation_gates",
+                                  return_value=(1, "tests failed", )), \
+                        patch.object(worker, "invoke_claude",
+                                     return_value=("sid", "\nRELEASED: 放弃该任务")), \
+                        patch.object(worker, "commit_working_tree_if_dirty") as commit:
+                    code, output, _, _ = worker.run_gate_with_retries(
+                        cfg, store, 41, claimed["epoch"], root, [], None, headless_env={}
+                    )
+                self.assertEqual(code, 99)
+                self.assertIn("RELEASED", output)
+                commit.assert_not_called()
+            finally:
+                store.close()
+
+    def test_resume_pr_exception_preserves_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(42, root / "wts", [], 60)
+                assert claimed is not None
+                wt = root / "wt42"
+                wt.mkdir()
+                store.update_fields(
+                    42,
+                    status="PR_OPENED",
+                    pr_number=77,
+                    worktree_path=str(wt),
+                    branch_name="agent/issue-42",
+                    worker_pgid=None,
+                )
+                detail = {"state": "OPEN", "labels": [], "title": "x", "body": "y"}
+                with patch.object(worker, "load_config", return_value=cfg), \
+                        patch.object(worker, "TaskStore", return_value=store), \
+                        patch.object(worker, "get_remote_branch_sha", return_value=""), \
+                        patch.object(worker, "build_headless_env", return_value={}), \
+                        patch.object(worker, "get_issue_detail", return_value=detail), \
+                        patch.object(worker, "sync_remote_human_commits",
+                                     return_value=(True, "", "")), \
+                        patch.object(worker, "invoke_claude",
+                                     side_effect=RuntimeError("socket reset")), \
+                        patch.object(worker, "transition_needs_decision") as needs, \
+                        patch.object(worker, "transition_released") as released, \
+                        patch.object(store, "record_worker_failure") as record:
+                    with self.assertRaises(RuntimeError):
+                        worker.execute_worker("resume_pr", 42, claimed["epoch"])
+                needs.assert_called_once()
+                self.assertTrue(needs.call_args.kwargs.get("skip_push"))
+                released.assert_not_called()
+                record.assert_not_called()
+                self.assertTrue(wt.exists())
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,8 +35,11 @@ REQUIRED_LABELS = {
     "needs_proposal": "EDEDED",
     "allow:large-diff": "C2E0C6",
     "allow:docs": "C2E0C6",
+    "allow:ci": "C2E0C6",
     "allow:nix": "C2E0C6",
 }
+
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 
 def run_gh(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -76,6 +79,68 @@ def has_human_assignee(issue_data: dict[str, Any], bot_login: str) -> list[str]:
         if login and login.lower() != bot:
             humans.append(login)
     return humans
+
+
+def is_trusted_actor(
+    login: str | None,
+    author_association: str | None,
+    trusted_users: list[str] | None = None,
+    review_bots: list[str] | None = None,
+) -> bool:
+    """公开仓防注入：仅受信任维护者/白名单用户/配置的 Review Bot 文本可进入 Prompt。"""
+    if (author_association or "").upper() in TRUSTED_AUTHOR_ASSOCIATIONS:
+        return True
+    actor = (login or "").strip().lower()
+    if not actor:
+        return False
+    trusted = {
+        item.lstrip("@").strip().lower()
+        for item in (trusted_users or [])
+        if item and item.strip()
+    }
+    if actor in trusted:
+        return True
+    return any(actor.startswith(prefix.lower()) for prefix in (review_bots or []) if prefix.strip())
+
+
+def get_authenticated_login(repo_root: Path) -> str:
+    res = run_gh(["api", "user", "--jq", ".login"], cwd=repo_root, check=False)
+    return (res.stdout or "").strip() if res.returncode == 0 else ""
+
+
+def assign_issue(repo_root: Path, issue_number: int, login: str) -> None:
+    cleaned = login.strip().lstrip("@")
+    if not cleaned:
+        return
+    run_gh(["issue", "edit", str(issue_number), "--add-assignee", cleaned], cwd=repo_root, check=False)
+
+
+def request_pr_reviewers(
+    repo_root: Path, pr_number: int, reviewers: list[str], bot_login: str = ""
+) -> None:
+    bot = bot_login.strip().lstrip("@").lower()
+    clean: list[str] = []
+    for item in reviewers:
+        login = (item or "").strip().lstrip("@")
+        if not login or login.lower() == bot or login.lower() in {c.lower() for c in clean}:
+            continue
+        clean.append(login)
+    if clean:
+        run_gh(
+            ["pr", "edit", str(pr_number), "--add-reviewer", ",".join(clean)],
+            cwd=repo_root,
+            check=False,
+        )
+
+
+def format_maintainer_cc(maintainers: list[str], bot_login: str = "") -> str:
+    bot = bot_login.strip().lstrip("@").lower()
+    clean: list[str] = []
+    for item in maintainers:
+        login = (item or "").strip().lstrip("@")
+        if login and login.lower() != bot:
+            clean.append(login)
+    return "\n\ncc " + " ".join(f"@{login}" for login in clean) if clean else ""
 
 
 def set_issue_status_label(repo_root: Path, issue_number: int, target_label: str | None, current_labels: list[str] | None = None) -> None:
@@ -131,13 +196,28 @@ def get_issue_detail(repo_root: Path, issue_number: int) -> dict[str, Any]:
     return json.loads(res.stdout)
 
 
-def latest_non_bot_comment_ts(issue_detail: dict[str, Any]) -> tuple[int, str]:
-    """获取最近一条非 L0 状态机评论的时间戳与正文（用于检测宽限期回复或人工拍板意见）"""
+def latest_non_bot_comment_ts(
+    issue_detail: dict[str, Any],
+    trusted_users: list[str] | None = None,
+    review_bots: list[str] | None = None,
+    bot_login: str = "",
+) -> tuple[int, str]:
+    """获取最近一条受信任人工评论的时间戳与正文（用于宽限期回复或人工拍板意见）。
+
+    公开仓中任何路人都能评论：只采信 authorAssociation / trusted_users / Review Bot。
+    """
+    bot = bot_login.strip().lstrip("@").lower()
     latest_ts = 0
     latest_body = ""
     for c in issue_detail.get("comments", []):
         body = c.get("body", "")
-        if "fsm:" in body:
+        # 仅精确匹配状态机元数据，不误伤正文里提到 "fsm:" 的正常评论。
+        if "<!-- claimd-fsm:" in body:
+            continue
+        author = (c.get("author") or {}).get("login", "")
+        if bot and (author or "").strip().lower() == bot:
+            continue
+        if not is_trusted_actor(author, c.get("authorAssociation"), trusted_users, review_bots):
             continue
         ts = parse_iso_ts(c.get("createdAt"))
         if ts >= latest_ts:
@@ -198,6 +278,7 @@ query($owner: String!, $name: String!, $prNumber: Int!) {
       isDraft
       headRefOid
       url
+      author { login }
       commits(last: 1) {
         nodes {
           commit {
@@ -229,6 +310,7 @@ query($owner: String!, $name: String!, $prNumber: Int!) {
       reviews(last: 20) {
         nodes {
           author { login }
+          authorAssociation
           state
           body
           submittedAt
@@ -242,6 +324,7 @@ query($owner: String!, $name: String!, $prNumber: Int!) {
           comments(first: 10) {
             nodes {
               author { login }
+              authorAssociation
               body
               path
               line
@@ -262,9 +345,16 @@ def get_repo_owner_name(repo_root: Path) -> tuple[str, str]:
 
 
 def inspect_pr_status(
-    repo_root: Path, pr_number: int, review_bots: list[str] | None = None
+    repo_root: Path,
+    pr_number: int,
+    review_bots: list[str] | None = None,
+    trusted_users: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate merge state, current-head checks, and configured AI review bots."""
+    """Aggregate merge state, current-head checks, and trusted AI-review feedback.
+
+    公开仓里任何人都能提交 Review/评论：只采信 authorAssociation 可信的发言，
+    防止攻击者用评论内容向 Agent 注入指令。
+    """
     owner, name = get_repo_owner_name(repo_root)
     res = run_gh(
         [
@@ -289,7 +379,7 @@ def inspect_pr_status(
     if rollup is None:
         # 刚推送尚未注册 Workflow 时视为 Pending（60 秒保护窗）
         now_ts = int(datetime.now(timezone.utc).timestamp())
-        if pushed_ts is None or now_ts - pushed_ts < 60:
+        if not pushed_ts or now_ts - pushed_ts < 60:
             checks_pending = True
     else:
         for ctx in rollup.get("contexts", {}).get("nodes", []):
@@ -313,14 +403,23 @@ def inspect_pr_status(
                     )
 
     # Track reviews for the exact head SHA and collect unresolved feedback.
-    bot_prefixes = [item.lower() for item in (review_bots or ["coderabbitai"])]
-    review_bots_seen_head = False
+    effective_bots = ["coderabbitai"] if review_bots is None else review_bots
+    bot_prefixes = [item.strip().lower() for item in effective_bots if item and item.strip()]
+    # 空列表语义 = 未配置任何 Review Bot：视为已满足，避免永久等待。
+    review_bots_seen_head = not bot_prefixes
     review_summaries: list[str] = []
     for rv in pr.get("reviews", {}).get("nodes", []):
-        author = (rv.get("author") or {}).get("login", "").lower()
+        author = (rv.get("author") or {}).get("login", "")
         rv_oid = (rv.get("commit") or {}).get("oid")
-        if any(author.startswith(prefix) for prefix in bot_prefixes) and rv_oid == head_sha:
+        if (
+            any(author.lower().startswith(prefix) for prefix in bot_prefixes)
+            and rv_oid == head_sha
+        ):
             review_bots_seen_head = True
+        if not is_trusted_actor(
+            author, rv.get("authorAssociation"), trusted_users, bot_prefixes
+        ):
+            continue
         if rv_oid == head_sha and rv.get("state") == "CHANGES_REQUESTED":
             review_summaries.append(f"[{author} CHANGES_REQUESTED]:\n{rv.get('body', '').strip()}")
 
@@ -328,7 +427,19 @@ def inspect_pr_status(
     for th in pr.get("reviewThreads", {}).get("nodes", []):
         if th.get("isResolved") or th.get("isOutdated"):
             continue
-        comments = th.get("comments", {}).get("nodes", [])
+        raw_comments = th.get("comments", {}).get("nodes", [])
+        if not raw_comments:
+            continue
+        comments = [
+            c for c in raw_comments
+            if is_trusted_actor(
+                (c.get("author") or {}).get("login", ""),
+                c.get("authorAssociation"),
+                trusted_users,
+                bot_prefixes,
+            )
+        ]
+        # 整条 Thread 全为路人评论时整体忽略，绝不写入 Prompt。
         if not comments:
             continue
         first = comments[0]

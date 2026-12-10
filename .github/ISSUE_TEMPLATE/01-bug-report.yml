@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a reproducible defect. Triage happens before automation.
+title: "[Bug]: "
+labels: ["bug", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Do **not** add the claim-ready label yourself --
+        a maintainer triages the report and decides when automation may pick it up.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Exact commands or UI steps that reproduce the problem.
+      placeholder: |
+        1. Run `claimd doctor`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the full error output or traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, claimd version, and the agent runner used.
+      value: |
+        - OS:
+        - Python:
+        - claimd:
+        - Agent runner:
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: Confirmation
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true

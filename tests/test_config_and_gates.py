@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -81,6 +82,86 @@ class ConfigAndGateTests(unittest.TestCase):
             code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
             self.assertEqual(code, 10)
             self.assertIn("ERR_NO_CHANGES", message)
+
+    def test_v020_fields_toml_and_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".claimd.toml").write_text(
+                "[repo]\ntrusted_users=[\"alice\"]\nauto_assign_bot=true\nmaintainers=[\"@bob\"]\n"
+                "[daemon]\nci_lookback_hours=6\n"
+                "[gates]\nci_protected_paths=[\".github/\", \".ci/\"]\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(repo, env={})
+            self.assertEqual(cfg.trusted_users, ["alice"])
+            self.assertTrue(cfg.auto_assign_bot)
+            self.assertEqual(cfg.maintainers, ["@bob"])
+            self.assertEqual(cfg.ci_lookback_hours, 6)
+            self.assertEqual(cfg.ci_protected_paths, [".github/", ".ci/"])
+            cfg_env = load_config(
+                repo,
+                env={
+                    "CLAIMD_TRUSTED_USERS": "carol,dave",
+                    "CLAIMD_AUTO_ASSIGN_BOT": "false",
+                    "CLAIMD_MAINTAINERS": "eve",
+                    "CLAIMD_CI_PROTECTED_PATHS": ".github/",
+                },
+            )
+            self.assertEqual(cfg_env.trusted_users, ["carol", "dave"])
+            self.assertFalse(cfg_env.auto_assign_bot)
+            self.assertEqual(cfg_env.maintainers, ["eve"])
+            self.assertEqual(cfg_env.ci_protected_paths, [".github/"])
+
+    def test_empty_numeric_env_placeholders_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(
+                Path(tmp),
+                env={
+                    "CLAIMD_MAX_WORKERS": "",
+                    "CLAIMD_CLAUDE_INVOKE_RETRIES": "  ",
+                    "CLAIMD_DAEMON_POLL_INTERVAL": "",
+                },
+            )
+            self.assertEqual(cfg.max_concurrent_workers, 2)
+            self.assertEqual(cfg.claude_invoke_retries, 2)
+
+    def test_explicit_repo_root_beats_global_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir()
+            other = Path(tmp) / "other"
+            other.mkdir()
+            with unittest.mock.patch.dict(os.environ, {"CLAIMD_REPO_ROOT": str(other)}, clear=False):
+                cfg = load_config(target)
+                self.assertEqual(cfg.repo_root, target.resolve())
+                cfg_env = load_config(target, env={"CLAIMD_REPO_ROOT": str(other)})
+                self.assertEqual(cfg_env.repo_root, other.resolve())
+
+    def test_github_workflow_needs_allow_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(Path(tmp), [".github/workflows/ci.yml"])
+            cfg = load_config(wt, env={})
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:ci", message)
+            # allow:docs must NOT bypass the CI protection.
+            code, message = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:docs"], os.environ.copy()
+            )
+            self.assertEqual(code, 42)
+            self.assertIn("allow:ci", message)
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:ci"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+
+    def test_non_ascii_protected_path_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(Path(tmp), ["docs/指南.md"])
+            cfg = load_config(wt, env={})
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:docs", message)
 
 
 if __name__ == "__main__":

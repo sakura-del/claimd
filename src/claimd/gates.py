@@ -29,7 +29,7 @@ def _run(command: str, cwd: Path, env: dict[str, str]) -> tuple[int, str]:
 
 def _git_diff(wt_path: Path, base_ref: str, *extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "diff", f"{base_ref}...HEAD", *extra],
+        ["git", "-c", "core.quotepath=false", "diff", f"{base_ref}...HEAD", *extra],
         cwd=wt_path,
         text=True,
         encoding="utf-8",
@@ -71,6 +71,14 @@ def run_quality_and_escalation_gates(
         return 42, (
             f"ESCALATION: changed file count ({len(files)}) exceeds limit "
             f"({cfg.max_changed_files}). Add allow:large-diff to proceed.\n{listing}"
+        )
+
+    ci_protected = [path for path in files if _matches_protected_path(path, cfg.ci_protected_paths)]
+    if ci_protected and "allow:ci" not in allow_flags:
+        # 仅 allow:docs / allow:large-diff 不可绕过；必须显式 allow:ci。
+        listing = "\n".join(f"- {path}" for path in ci_protected)
+        return 42, (
+            "ESCALATION: CI/workflow paths changed. Add allow:ci to proceed.\n" + listing
         )
 
     protected = [path for path in files if _matches_protected_path(path, cfg.protected_paths)]
