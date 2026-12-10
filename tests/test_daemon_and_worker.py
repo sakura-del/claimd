@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import shutil
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -212,6 +213,71 @@ class WorkerFailureHandlingTests(unittest.TestCase):
                 self.assertTrue(wt.exists())
             finally:
                 store.close()
+
+
+class PrepareWorktreeShellInitTests(unittest.TestCase):
+    """run_cmd(shell=True) must execute worktree_init_cmd on POSIX and Windows."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.origin = self.root / "origin.git"
+        self.seed = self.root / "seed"
+        self.repo = self.root / "repo"
+
+        def git(*args: str, cwd: Path | None = None) -> None:
+            subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        git("init", "--bare", "-b", "main", str(self.origin))
+        git("clone", str(self.origin), str(self.seed))
+        git(
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+            cwd=self.seed,
+        )
+        git("push", "origin", "main", cwd=self.seed)
+        git("clone", str(self.origin), str(self.repo))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_prepare_fresh_worktree_runs_shell_init_command(self) -> None:
+        cfg = load_config(self.repo, env={})
+        object.__setattr__(cfg, "worktree_root", self.root / "wts")
+        cfg.ensure_dirs()
+
+        marker = self.root / "init-ran.txt"
+        script = self.root / "init_marker.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        object.__setattr__(cfg, "worktree_init_cmd", f'"{sys.executable}" "{script}"')
+
+        store = TaskStore(cfg.db_path)
+        try:
+            claimed = store.try_claim_issue(7, self.root / "wts", [], 60)
+            assert claimed is not None
+            wt = self.root / "wt7"
+            slot = daemon.prepare_fresh_worktree(cfg, store, 7, wt, "agent/issue-7")
+            self.assertEqual(slot, 0)
+            self.assertTrue(wt.exists())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":
