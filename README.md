@@ -4,6 +4,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
+[![PyPI version](https://img.shields.io/pypi/v/claimd)](https://pypi.org/project/claimd/)
 [![CI](https://github.com/sakura-del/claimd/actions/workflows/ci.yml/badge.svg)](https://github.com/sakura-del/claimd/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![Zero runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)
