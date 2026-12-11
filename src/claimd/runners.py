@@ -15,6 +15,22 @@ from .config import Config
 class RunnerResult:
     session_id: str | None
     summary: str
+    cost_usd: float = 0.0
+    num_turns: int = 0
+
+
+def _as_float(value: object) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _as_int(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
 
 
 class AgentRunner(Protocol):
@@ -120,7 +136,12 @@ class ClaudeRunner:
                 f"(exit={result.returncode}): stdout={result.stdout[-1000:]!r} "
                 f"stderr={result.stderr[-1000:]!r}"
             ) from exc
-        return RunnerResult(payload.get("session_id"), payload.get("result", "").strip())
+        return RunnerResult(
+            payload.get("session_id"),
+            payload.get("result", "").strip(),
+            _as_float(payload.get("total_cost_usd")),
+            _as_int(payload.get("num_turns")),
+        )
 
 
 def create_runner(cfg: Config) -> AgentRunner:

@@ -152,8 +152,15 @@ def command_init(args: argparse.Namespace) -> int:
     if args.with_templates:
         owner_repo = ""
         if shutil.which("gh"):
-            repo_view = _run(["gh", "repo", "view", "--json", "owner,name"], cwd=cfg.repo_root)
-            if repo_view.returncode == 0:
+            try:
+                repo_view = _run(
+                    ["gh", "repo", "view", "--json", "owner,name"],
+                    cwd=cfg.repo_root,
+                    timeout=8,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                repo_view = None
+            if repo_view is not None and repo_view.returncode == 0:
                 try:
                     data = json.loads(repo_view.stdout)
                     owner_repo = f"{data['owner']['login']}/{data['name']}"
@@ -257,7 +264,9 @@ def _lease_text(value: int | None) -> str:
     return f"{remaining // 60}m" if remaining else "expired"
 
 
-def _status_daemon(cfg: Config, active: int = 0, closed: int = 0) -> dict[str, object]:
+def _status_daemon(
+    cfg: Config, active: int = 0, closed: int = 0, daily_cost_usd: float = 0.0
+) -> dict[str, object]:
     return {
         "repo_root": str(cfg.repo_root),
         "db_path": str(cfg.db_path),
@@ -265,6 +274,7 @@ def _status_daemon(cfg: Config, active: int = 0, closed: int = 0) -> dict[str, o
         "poll_interval_sec": cfg.poll_interval_sec,
         "active_workers": active,
         "closed_tasks": closed,
+        "daily_cost_usd": round(float(daily_cost_usd), 6),
     }
 
 
@@ -275,6 +285,8 @@ def _status_task(row) -> dict[str, object]:
         "pr_number": row["pr_number"],
         "epoch": row["epoch"],
         "updated_at": row["updated_at"],
+        "total_cost_usd": round(float(row["total_cost_usd"] or 0.0), 6),
+        "total_turns": int(row["total_turns"] or 0),
     }
 
 
@@ -293,10 +305,11 @@ def command_status(args: argparse.Namespace) -> int:
         if as_json:
             active = sum(1 for row in rows if is_pgid_alive(row["worker_pgid"]))
             closed = sum(1 for row in rows if row["status"] == "CLOSED")
+            daily_cost = store.sum_daily_cost(int(time.time()) - 24 * 3600)
             print(
                 json.dumps(
                     {
-                        "daemon": _status_daemon(cfg, active, closed),
+                        "daemon": _status_daemon(cfg, active, closed, daily_cost),
                         "tasks": [_status_task(row) for row in rows],
                     },
                     indent=2,
@@ -306,8 +319,8 @@ def command_status(args: argparse.Namespace) -> int:
         if not rows:
             print("No claimd tasks yet.")
             return 0
-        print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | LEASE_LEFT | BRANCH")
-        print("------+----------------+-------+------+-----------+------+--------+------------+-------")
+        print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | COST   | LEASE_LEFT | BRANCH")
+        print("------+----------------+-------+------+-----------+------+--------+--------+------------+-------")
         active = 0
         closed = 0
         for row in rows:
@@ -319,6 +332,7 @@ def command_status(args: argparse.Namespace) -> int:
                 f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
                 f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
                 f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
+                f"{'$%.2f' % float(row['total_cost_usd'] or 0):<6} | "
                 f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"
             )
         print(f"\nActive workers: {active}/{cfg.max_concurrent_workers} slots; closed tasks: {closed}")

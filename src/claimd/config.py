@@ -67,6 +67,8 @@ class Config:
     pr_debounce_sec: int = 240
     log_retention_days: int = 14
     ci_lookback_hours: int = 72
+    max_cost_per_issue_usd: float = 0.0
+    max_daily_cost_usd: float = 0.0
 
     claude_timeout_sec: int = 5100
     claude_max_turns: int = 80
@@ -140,6 +142,8 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_MAINTAINERS": ("maintainers", "list"),
     "CLAIMD_PR_LANGUAGE": ("pr_language", "str"),
     "CLAIMD_CI_LOOKBACK_HOURS": ("ci_lookback_hours", "int"),
+    "CLAIMD_MAX_COST_PER_ISSUE_USD": ("max_cost_per_issue_usd", "float"),
+    "CLAIMD_MAX_DAILY_COST_USD": ("max_daily_cost_usd", "float"),
     "CLAIMD_POLL_INTERVAL": ("poll_interval_sec", "int"),
     "CLAIMD_MAX_WORKERS": ("max_concurrent_workers", "int"),
     "CLAIMD_LEASE_DURATION_SEC": ("lease_duration_sec", "int"),
@@ -205,6 +209,8 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "lease_duration_sec": "lease_duration_sec", "grace_duration_sec": "grace_duration_sec",
             "pr_debounce_sec": "pr_debounce_sec", "log_retention_days": "log_retention_days",
             "ci_lookback_hours": "ci_lookback_hours",
+            "max_cost_per_issue_usd": "max_cost_per_issue_usd",
+            "max_daily_cost_usd": "max_daily_cost_usd",
             "max_pr_fix_rounds": "max_pr_fix_rounds",
             "max_failed_attempts": "max_failed_attempts",
             "failure_window_hours": "failure_window_hours",
@@ -255,13 +261,15 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             # 显式 repo_root 参数优先，避免全局环境变量把调用方目标仓库改掉。
             continue
         raw = overrides[env_name]
-        if kind in ("int", "bool", "path") and str(raw).strip() == "":
+        if kind in ("int", "bool", "path", "float") and str(raw).strip() == "":
             # Docker .env 常见空占位：跳过而非 int("") 崩溃。
             continue
         if kind == "bool":
             values[field_name] = _as_bool(raw)
         elif kind == "int":
             values[field_name] = int(raw)
+        elif kind == "float":
+            values[field_name] = float(raw)
         elif kind == "list":
             values[field_name] = _as_list(raw)
         else:

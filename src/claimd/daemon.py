@@ -616,6 +616,16 @@ def scan_claimable_issues(cfg: Config, store: TaskStore, dry_run: bool = False) 
     if available_slots <= 0:
         return
 
+    if cfg.max_daily_cost_usd > 0:
+        spent = store.sum_daily_cost(int(time.time()) - 24 * 3600)
+        if spent >= cfg.max_daily_cost_usd:
+            log.warning(
+                "Daily cost $%.2f reached budget $%.2f; skipping new claims",
+                spent,
+                cfg.max_daily_cost_usd,
+            )
+            return
+
     candidates = list_claim_ready_issues(cfg.repo_root)
     for item in candidates:
         if available_slots <= 0:

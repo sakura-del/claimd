@@ -58,6 +58,29 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(cfg2.runtime_dir, (repo / "rt2").resolve())
             self.assertEqual(cfg2.pr_language, "zh")
 
+    def test_cost_budget_defaults_and_env_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            cfg = load_config(repo, env={})
+            self.assertEqual(cfg.max_cost_per_issue_usd, 0.0)
+            self.assertEqual(cfg.max_daily_cost_usd, 0.0)
+            cfg2 = load_config(
+                repo,
+                env={
+                    "CLAIMD_MAX_COST_PER_ISSUE_USD": "2.5",
+                    "CLAIMD_MAX_DAILY_COST_USD": "10",
+                },
+            )
+            self.assertAlmostEqual(cfg2.max_cost_per_issue_usd, 2.5)
+            self.assertAlmostEqual(cfg2.max_daily_cost_usd, 10.0)
+            (repo / ".claimd.toml").write_text(
+                "[daemon]\nmax_cost_per_issue_usd = 1.25\nmax_daily_cost_usd = 4.5\n",
+                encoding="utf-8",
+            )
+            cfg3 = load_config(repo, env={})
+            self.assertAlmostEqual(cfg3.max_cost_per_issue_usd, 1.25)
+            self.assertAlmostEqual(cfg3.max_daily_cost_usd, 4.5)
+
     def _branch_with_files(
         self, root: Path, names: list[str], contents: dict[str, str] | None = None
     ) -> Path:
@@ -66,6 +89,8 @@ class ConfigAndGateTests(unittest.TestCase):
         git(wt, "init", "-b", "main")
         git(wt, "config", "user.name", "Test User")
         git(wt, "config", "user.email", "test@example.invalid")
+        # Windows 上 autocrlf 会把 .sh 的 LF 转成 CRLF，bash 会把 "0\r" 当成非法数字。
+        git(wt, "config", "core.autocrlf", "false")
         (wt / "base.txt").write_text("base\n", encoding="utf-8")
         git(wt, "add", "base.txt")
         git(wt, "commit", "-m", "chore: base")
@@ -75,7 +100,9 @@ class ConfigAndGateTests(unittest.TestCase):
         for name in names:
             path = wt / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text((contents or {}).get(name, "changed\n"), encoding="utf-8")
+            path.write_text(
+                (contents or {}).get(name, "changed\n"), encoding="utf-8", newline="\n"
+            )
         git(wt, "add", ".")
         git(wt, "commit", "-m", "fix: change files")
         return wt
