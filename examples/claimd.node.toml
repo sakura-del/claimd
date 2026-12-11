@@ -5,6 +5,10 @@ review_bots = ["coderabbitai"]
 
 [daemon]
 max_workers = 2
+# 0 = unlimited. Per-issue overrun escalates the task to NEEDS_DECISION;
+# 24h spend over the daily budget pauses new claims.
+max_cost_per_issue_usd = 0.0
+max_daily_cost_usd = 0.0
 
 [gates]
 max_changed_files = 8
