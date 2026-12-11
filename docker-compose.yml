@@ -12,6 +12,11 @@ services:
   claimd:
     image: ghcr.io/sakura-del/claimd:latest
     init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
     restart: unless-stopped
     env_file:
       - .env

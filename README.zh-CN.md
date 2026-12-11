@@ -175,6 +175,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm
 USER claimd
 ```
 
+对**公开仓库**，建议用 Docker 运行，并只给目标单仓的 Fine-grained PAT 授予 `Contents`、`Issues`、`Pull requests` 读写权限。compose 服务已 `cap_drop: ALL`（丢弃全部 Linux capabilities）、`no-new-privileges:true`（禁止提权）、限制 PID 数，并把 clone 与 Worktree 放在命名卷里，被注入的命令无法触达宿主机。
+
 `v*` Tag 通过 `docker.yml` 发布 `ghcr.io/sakura-del/claimd:latest`、`:<tag>` 和 `:<major.minor>`；每个 PR 都会构建镜像并跑容器冒烟（uid 1000，`claimd`/`git`/`gh`/`claude`/`tini` 均可用）。
 
 ## 配置说明

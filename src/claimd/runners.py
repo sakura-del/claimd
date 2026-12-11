@@ -36,8 +36,7 @@ ALLOWED_TOOLS = (
     "Bash(alembic:*)", "Bash(uv run:*)", "Bash(make docscheck:*)",
     "Bash(npm run:*)", "Bash(pnpm run:*)", "Bash(pnpm test:*)", "Bash(pnpm typecheck:*)",
     "Bash(npx vitest run:*)",
-    "Bash(gh issue create:*)", "Bash(gh issue list:*)", "Bash(gh issue view:*)",
-    "Bash(gh pr view:*)", "Bash(gh pr list:*)",
+    "Bash(gh issue create:*)",
 )
 TRANSIENT_FAILURE_MARKERS = (
     "econnreset", "connection dropped", "connection error", "socket hang up",
