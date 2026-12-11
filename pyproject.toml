@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claimd"
-version = "0.2.4"
+version = "0.2.5"
 description = "Deterministic L0 Issue-to-PR daemon for Claude Code with git worktree isolation, zero-token polling, and human-safe guardrails."
 readme = "README.md"
 requires-python = ">=3.11"
