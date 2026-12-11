@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from claimd import worker
+from claimd.config import load_config
+from claimd.db import TaskStore
 from claimd.gh_client import (
     format_maintainer_cc,
     inspect_pr_status,
@@ -15,6 +19,7 @@ from claimd.gh_client import (
     latest_non_bot_comment_ts,
     request_pr_reviewers,
 )
+from claimd.runners import ALLOWED_TOOLS
 
 
 def _completed(stdout: str) -> MagicMock:
@@ -197,6 +202,84 @@ class InspectPrStatusTests(unittest.TestCase):
         ]
         info = self._inspect(payload, trusted_users=["@alice"])
         self.assertIn("白名单用户意见", "\n".join(info["actionable_feedback"]))
+
+
+class AgentToolSurfaceTests(unittest.TestCase):
+    def test_raw_gh_reads_are_not_allowed(self) -> None:
+        """Issue/PR context must come from the filtered L0 prompt, not raw gh reads."""
+        joined = "\n".join(ALLOWED_TOOLS)
+        for forbidden in ("gh issue view", "gh issue list", "gh pr view", "gh pr list"):
+            self.assertNotIn(forbidden, joined)
+        self.assertIn("gh issue create", joined)
+
+
+class DockerSandboxTests(unittest.TestCase):
+    def test_compose_drops_capabilities_and_privileges(self) -> None:
+        compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("cap_drop", compose)
+        self.assertIn("- ALL", compose)
+        self.assertIn("no-new-privileges:true", compose)
+        self.assertIn("init: true", compose)
+        self.assertIn("pids_limit", compose)
+
+
+class UntrustedInputGuardTests(unittest.TestCase):
+    """Every worker action must prepend UNTRUSTED_INPUT_GUARD to the runner prompt."""
+
+    def _capture_prompt(self, action: str, issue_num: int) -> str:
+        captured: list[str] = []
+
+        def capture(*args: object, **kwargs: object) -> None:
+            prompt = kwargs.get("prompt", args[2] if len(args) > 2 else None)
+            captured.append(str(prompt))
+            raise RuntimeError("captured")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(issue_num, root / "wts", [], 60)
+                assert claimed is not None
+                wt = root / f"wt{issue_num}"
+                wt.mkdir()
+                store.update_fields(
+                    issue_num,
+                    status="CLAIMED",
+                    branch_name=f"agent/issue-{issue_num}",
+                    worktree_path=str(wt),
+                    pr_number=77 if action == "resume_pr" else None,
+                    worker_slot=0,
+                    worker_pgid=None,
+                )
+                detail = {"state": "OPEN", "labels": [], "title": "t", "body": "b", "comments": []}
+                with patch.object(worker, "load_config", return_value=cfg), \
+                        patch.object(worker, "TaskStore", return_value=store), \
+                        patch.object(worker, "build_headless_env", return_value={}), \
+                        patch.object(worker, "get_remote_branch_sha", return_value=""), \
+                        patch.object(worker, "get_issue_detail", return_value=detail), \
+                        patch.object(worker, "invoke_claude", side_effect=capture), \
+                        patch.object(worker, "transition_needs_decision"), \
+                        patch.object(worker, "transition_released"), \
+                        patch.object(worker, "transition_failed"), \
+                        patch.object(store, "record_worker_failure"), \
+                        patch.object(store, "count_recent_failures", return_value=0):
+                    with self.assertRaises(RuntimeError):
+                        worker.execute_worker(action, issue_num, claimed["epoch"])
+            finally:
+                store.close()
+
+        self.assertTrue(captured)
+        return captured[0]
+
+    def test_all_actions_prefix_untrusted_input_guard(self) -> None:
+        for issue_num, action in ((51, "fix"), (52, "resume_decision"), (53, "resume_pr")):
+            prompt = self._capture_prompt(action, issue_num)
+            self.assertTrue(prompt.startswith(worker.UNTRUSTED_INPUT_GUARD), action)
+            self.assertIn("NEEDS_DECISION: suspicious or untrusted command", prompt)
 
 
 if __name__ == "__main__":

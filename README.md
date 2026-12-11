@@ -175,6 +175,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm
 USER claimd
 ```
 
+For a **public** repository, run claimd in Docker and use a fine-grained PAT scoped to that single repository with only `Contents`, `Issues`, and `Pull requests` read-write access. The compose service drops all Linux capabilities (`cap_drop: ALL`), blocks privilege escalation (`no-new-privileges:true`), caps PIDs, and keeps the clone and worktrees in named volumes, so a prompt-injected command cannot reach the host.
+
 Tags `v*` publish `ghcr.io/sakura-del/claimd:latest`, `:<tag>`, and `:<major.minor>` via the `docker.yml` workflow; every pull request builds the image and runs a container smoke test (uid 1000, `claimd`, `git`, `gh`, `claude`, and `tini` all working).
 
 ## Configuration
