@@ -437,5 +437,110 @@ class CiLatestRunTests(unittest.TestCase):
         self.assertEqual(count, 0)
 
 
+class DeletedIssueHandlingTests(unittest.TestCase):
+    """Deleted tracked issues must not crash a tick; stale rows are marked CLOSED."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _missing_detail(issue: int) -> dict:
+        return {
+            "number": issue,
+            "state": "CLOSED",
+            "title": "",
+            "body": "",
+            "labels": [],
+            "assignees": [],
+            "comments": [],
+            "updatedAt": None,
+            "missing": True,
+        }
+
+    def _claimed_task(self, issue: int, pgid: int = 424242) -> Path:
+        claimed = self.store.try_claim_issue(issue, self.root / "wts", [], 5400)
+        assert claimed is not None
+        wt = self.root / f"wt{issue}"
+        wt.mkdir()
+        self.store.update_fields(
+            issue,
+            status="CLAIMED",
+            worktree_path=str(wt),
+            worker_pgid=pgid,
+        )
+        return wt
+
+    def test_scan_active_leases_closes_deleted_issue(self) -> None:
+        issue = 61
+        self._claimed_task(issue)
+        with patch.object(
+            daemon, "get_issue_detail", return_value=self._missing_detail(issue)
+        ), patch.object(daemon, "kill_worker_pgid") as kill, patch.object(
+            daemon, "cleanup_worktree"
+        ) as cleanup:
+            daemon.scan_active_leases(self.cfg, self.store)
+
+        row = self.store.conn.execute(
+            "SELECT status, worker_pgid FROM issue_tasks WHERE issue_number = ?", (issue,)
+        ).fetchone()
+        self.assertEqual(row["status"], "CLOSED")
+        self.assertIsNone(row["worker_pgid"])
+        kill.assert_called_once_with(424242)
+        cleanup.assert_called_once()
+
+    def test_scan_active_leases_skips_transient_failure(self) -> None:
+        issue = 62
+        self._claimed_task(issue)
+        unavailable = {
+            "number": issue,
+            "state": "UNKNOWN",
+            "labels": [],
+            "assignees": [],
+            "comments": [],
+            "missing": False,
+        }
+        with patch.object(daemon, "get_issue_detail", return_value=unavailable), \
+                patch.object(daemon, "kill_worker_pgid") as kill, \
+                patch.object(daemon, "cleanup_worktree") as cleanup, \
+                patch.object(daemon, "is_pgid_alive", return_value=False):
+            daemon.scan_active_leases(self.cfg, self.store)
+
+        row = self.store.conn.execute(
+            "SELECT status, worker_pgid FROM issue_tasks WHERE issue_number = ?", (issue,)
+        ).fetchone()
+        self.assertEqual(row["status"], "CLAIMED")
+        self.assertEqual(row["worker_pgid"], 424242)
+        kill.assert_not_called()
+        cleanup.assert_not_called()
+
+    def test_run_tick_survives_deleted_issue_and_cleans_row(self) -> None:
+        issue = 63
+        self._claimed_task(issue)
+        with patch.object(
+            daemon, "get_issue_detail", return_value=self._missing_detail(issue)
+        ), patch.object(daemon, "scan_main_ci_failures"), patch.object(
+            daemon, "scan_needs_decision"
+        ), patch.object(daemon, "scan_open_prs"), patch.object(
+            daemon, "scan_claimable_issues"
+        ), patch.object(daemon, "scan_housekeeping"), patch.object(
+            daemon, "kill_worker_pgid"
+        ), patch.object(daemon, "cleanup_worktree"):
+            daemon.run_tick(self.cfg, self.store)
+
+        row = self.store.conn.execute(
+            "SELECT status, worker_pgid FROM issue_tasks WHERE issue_number = ?", (issue,)
+        ).fetchone()
+        self.assertEqual(row["status"], "CLOSED")
+        self.assertIsNone(row["worker_pgid"])
+
+
 if __name__ == "__main__":
     unittest.main()

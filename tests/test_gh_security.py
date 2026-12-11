@@ -14,6 +14,7 @@ from claimd.config import load_config
 from claimd.db import TaskStore
 from claimd.gh_client import (
     format_maintainer_cc,
+    get_issue_detail,
     inspect_pr_status,
     is_trusted_actor,
     latest_non_bot_comment_ts,
@@ -202,6 +203,55 @@ class InspectPrStatusTests(unittest.TestCase):
         ]
         info = self._inspect(payload, trusted_users=["@alice"])
         self.assertIn("白名单用户意见", "\n".join(info["actionable_feedback"]))
+
+
+class MissingIssueDetailTests(unittest.TestCase):
+    """Deleted/missing issues must not raise; transient failures must not look CLOSED."""
+
+    @staticmethod
+    def _result(returncode: int, stdout: str = "", stderr: str = "") -> MagicMock:
+        result = MagicMock()
+        result.returncode = returncode
+        result.stdout = stdout
+        result.stderr = stderr
+        return result
+
+    def test_deleted_issue_returns_closed_sentinel_without_check(self) -> None:
+        stderr = "GraphQL: Could not resolve to an Issue with the number of 99. (repository.issue)"
+        with patch(
+            "claimd.gh_client.run_gh", return_value=self._result(1, stderr=stderr)
+        ) as gh:
+            detail = get_issue_detail(Path("."), 99)
+        self.assertEqual(detail["state"], "CLOSED")
+        self.assertTrue(detail["missing"])
+        self.assertEqual(detail["labels"], [])
+        self.assertEqual(detail["comments"], [])
+        self.assertFalse(gh.call_args.kwargs["check"])
+
+    def test_transient_failure_is_not_marked_closed(self) -> None:
+        with patch(
+            "claimd.gh_client.run_gh",
+            return_value=self._result(1, stderr="dial tcp: network is unreachable"),
+        ):
+            detail = get_issue_detail(Path("."), 99)
+        self.assertEqual(detail["state"], "UNKNOWN")
+        self.assertFalse(detail["missing"])
+
+    def test_repository_inaccessible_is_not_treated_as_deleted_issue(self) -> None:
+        stderr = "GraphQL: Could not resolve to a Repository with the name 'o/r'."
+        with patch(
+            "claimd.gh_client.run_gh", return_value=self._result(1, stderr=stderr)
+        ):
+            detail = get_issue_detail(Path("."), 99)
+        self.assertEqual(detail["state"], "UNKNOWN")
+        self.assertFalse(detail["missing"])
+
+    def test_successful_view_still_parses_json(self) -> None:
+        payload = {"number": 5, "state": "OPEN", "labels": [], "comments": []}
+        with patch(
+            "claimd.gh_client.run_gh", return_value=self._result(0, json.dumps(payload))
+        ):
+            self.assertEqual(get_issue_detail(Path("."), 5), payload)
 
 
 class AgentToolSurfaceTests(unittest.TestCase):

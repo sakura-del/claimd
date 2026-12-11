@@ -154,6 +154,9 @@ def scan_main_ci_failures(cfg: Config, store: TaskStore, dry_run: bool = False) 
                         (run_id, full_fp),
                     )
                     continue
+                if detail.get("state") not in ("OPEN", "CLOSED"):
+                    # 瞬时故障：保留原 incident 记录，避免重复开单。
+                    continue
             else:
                 continue
 
@@ -255,10 +258,19 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
         wt_path = Path(t["worktree_path"])
         detail = get_issue_detail(cfg.repo_root, issue_num)
         if detail.get("state") == "CLOSED":
+            # 真实关闭或已删除/不存在的 Issue：回收 Worktree 并清理陈旧任务行。
             if not dry_run:
                 kill_worker_pgid(t["worker_pgid"])
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+            continue
+        if detail.get("state") != "OPEN":
+            # 瞬时 gh 故障（网络/鉴权）不应被误判为关闭，跳过本轮即可。
+            log.warning(
+                "Issue #%d detail unavailable (state=%s); skipping lease check this tick",
+                issue_num,
+                detail.get("state"),
+            )
             continue
         if pause_for_human_takeover(cfg, store, t, detail, dry_run):
             continue
@@ -386,6 +398,13 @@ def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) ->
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
             continue
+        if detail.get("state") != "OPEN":
+            log.warning(
+                "Issue #%d detail unavailable (state=%s); skipping decision check this tick",
+                issue_num,
+                detail.get("state"),
+            )
+            continue
         if has_human_assignee(detail, cfg.bot_github_login):
             continue
 
@@ -439,6 +458,23 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
         pr_num = t["pr_number"]
         wt_path = Path(t["worktree_path"])
         detail = get_issue_detail(cfg.repo_root, issue_num)
+        if detail.get("missing"):
+            log.warning(
+                "Issue #%d no longer exists on GitHub; closing stale PR_OPENED task",
+                issue_num,
+            )
+            if not dry_run:
+                kill_worker_pgid(t["worker_pgid"])
+                cleanup_worktree(cfg.repo_root, wt_path)
+                store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+            continue
+        if detail.get("state") not in ("OPEN", "CLOSED"):
+            log.warning(
+                "Issue #%d detail unavailable (state=%s); skipping PR check this tick",
+                issue_num,
+                detail.get("state"),
+            )
+            continue
         if is_pgid_alive(t["worker_pgid"]) or not pr_num:
             pause_for_human_takeover(cfg, store, t, detail, dry_run)
             continue
