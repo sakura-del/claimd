@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -264,12 +265,60 @@ class MissingIssueDetailTests(unittest.TestCase):
 
 
 class AgentToolSurfaceTests(unittest.TestCase):
-    def test_raw_gh_reads_are_not_allowed(self) -> None:
-        """Issue/PR context must come from the filtered L0 prompt, not raw gh reads."""
+    def test_agent_cannot_call_raw_gh_or_gh_writes(self) -> None:
+        """All gh reads/writes stay in deterministic outer code, never in the LLM."""
         joined = "\n".join(ALLOWED_TOOLS)
-        for forbidden in ("gh issue view", "gh issue list", "gh pr view", "gh pr list"):
+        for forbidden in (
+            "gh issue view", "gh issue list", "gh issue create", "gh issue comment",
+            "gh issue close", "gh pr view", "gh pr list", "gh pr create", "gh pr merge",
+        ):
             self.assertNotIn(forbidden, joined)
-        self.assertIn("gh issue create", joined)
+
+    def test_no_raw_gh_shell_tools_remain(self) -> None:
+        self.assertEqual([tool for tool in ALLOWED_TOOLS if "gh " in tool], [])
+
+
+class HeadlessEnvIsolationTests(unittest.TestCase):
+    """The agent subprocess must not inherit bot GitHub credentials."""
+
+    def test_build_headless_env_strips_tokens_without_mutating_os_environ(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp), env={})
+            cfg.ensure_dirs()
+            tokens = {
+                "GH_TOKEN": "ghp_sentinel",
+                "GITHUB_TOKEN": "github_pat_sentinel",
+                "GH_ENTERPRISE_TOKEN": "ent_sentinel",
+                "GITHUB_ENTERPRISE_TOKEN": "ent2_sentinel",
+            }
+            with patch.dict(os.environ, tokens):
+                env = worker.build_headless_env(cfg, 2)
+                for key, value in tokens.items():
+                    self.assertEqual(os.environ[key], value)
+            for key in tokens:
+                self.assertNotIn(key, env)
+            empty = cfg.runtime_dir / "empty-gh-config"
+            self.assertEqual(env["GH_CONFIG_DIR"], str(empty))
+            self.assertTrue(empty.is_dir())
+            self.assertEqual(list(empty.iterdir()), [])
+            self.assertEqual(env["CLAIMD_WORKER_SLOT"], "2")
+            self.assertEqual(env["GH_PROMPT_DISABLED"], "1")
+
+    def test_invoke_claude_receives_scrubbed_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.ensure_dirs()
+            runner = MagicMock()
+            runner.invoke.return_value = MagicMock(session_id="sid", summary="ok")
+            with patch.dict(os.environ, {"GH_TOKEN": "ghp_sentinel"}), patch.object(
+                worker, "create_runner", return_value=runner
+            ):
+                worker.invoke_claude(cfg, root, "prompt", None)
+                self.assertEqual(os.environ["GH_TOKEN"], "ghp_sentinel")
+            passed_env = runner.invoke.call_args.args[3]
+            self.assertNotIn("GH_TOKEN", passed_env)
+            self.assertNotIn("GITHUB_TOKEN", passed_env)
 
 
 class DockerSandboxTests(unittest.TestCase):

@@ -60,8 +60,23 @@ def run_cmd(
     )
 
 
+_GH_CREDENTIAL_ENV_KEYS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+)
+
+
 def build_headless_env(cfg: Config, slot: int) -> dict[str, str]:
-    """Build the shared Worker/Runner/gate environment for one isolated slot."""
+    """Build the shared Worker/Runner/gate environment for one isolated slot.
+
+    The returned dict is handed to the agent subprocess. GitHub credentials are
+    deliberately removed and ``GH_CONFIG_DIR`` is redirected to an empty dir so
+    the LLM cannot reach the bot account even under prompt injection. Only the
+    new dict is mutated: ``os.environ`` stays intact for the daemon's own
+    ``run_gh()`` calls (PR creation, comments, label updates).
+    """
     env = {
         **os.environ,
         "CI": "true",
@@ -70,6 +85,11 @@ def build_headless_env(cfg: Config, slot: int) -> dict[str, str]:
         "CLAIMD_WORKER_SLOT": str(slot),
         "CLAIMD_PORT_OFFSET": str(cfg.port_base + slot * 100),
     }
+    for key in _GH_CREDENTIAL_ENV_KEYS:
+        env.pop(key, None)
+    empty_gh_config = cfg.runtime_dir / "empty-gh-config"
+    empty_gh_config.mkdir(parents=True, exist_ok=True)
+    env["GH_CONFIG_DIR"] = str(empty_gh_config)
     if cfg.db_url_template:
         db_url = cfg.db_url_template.format(slot=slot)
         env["DATABASE_URL"] = db_url
