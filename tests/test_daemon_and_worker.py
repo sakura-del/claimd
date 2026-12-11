@@ -347,5 +347,95 @@ class PrepareWorktreeShellInitTests(unittest.TestCase):
             store.close()
 
 
+class StaleClaimedLeaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _claim_dead_worker(self, issue: int = 7) -> int:
+        self.assertIsNotNone(self.store.try_claim_issue(issue, self.root / "wts", [], 5400))
+        self.store.update_fields(
+            issue,
+            status="CLAIMED",
+            worker_pgid=424242,
+            claimed_at=int(time.time()) - 120,
+        )
+        return issue
+
+    def test_dead_worker_lease_is_released_and_relabelled(self) -> None:
+        issue = self._claim_dead_worker()
+        detail = {"state": "OPEN", "labels": [], "assignees": [], "title": "stale", "body": ""}
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon, "is_pgid_alive", return_value=False
+        ), patch.object(daemon, "set_issue_status_label") as relabel:
+            daemon.scan_active_leases(self.cfg, self.store)
+        row = self.store.conn.execute(
+            "SELECT status, worker_pgid FROM issue_tasks WHERE issue_number = ?", (issue,)
+        ).fetchone()
+        self.assertEqual(row["status"], "RELEASED")
+        self.assertIsNone(row["worker_pgid"])
+        relabel.assert_called_once_with(self.cfg.repo_root, issue, "status:claim-ready")
+
+    def test_alive_worker_lease_is_kept(self) -> None:
+        issue = self._claim_dead_worker()
+        detail = {"state": "OPEN", "labels": [], "assignees": [], "title": "alive", "body": ""}
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon, "is_pgid_alive", return_value=True
+        ), patch.object(daemon, "set_issue_status_label"):
+            daemon.scan_active_leases(self.cfg, self.store)
+        row = self.store.conn.execute(
+            "SELECT status FROM issue_tasks WHERE issue_number = ?", (issue,)
+        ).fetchone()
+        self.assertEqual(row["status"], "CLAIMED")
+
+
+class CiLatestRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_older_failure_ignored_when_latest_run_is_green(self) -> None:
+        latest = [
+            {
+                "databaseId": 901,
+                "workflowName": "CI",
+                "conclusion": "success",
+                "headSha": "a" * 40,
+                "url": "https://example.invalid/run/901",
+                "createdAt": "2026-12-11T06:00:00Z",
+            },
+            {
+                "databaseId": 900,
+                "workflowName": "CI",
+                "conclusion": "failure",
+                "headSha": "b" * 40,
+                "url": "https://example.invalid/run/900",
+                "createdAt": "2026-12-11T05:00:00Z",
+            },
+        ]
+        with patch.object(daemon, "list_latest_base_runs", return_value=latest), patch.object(
+            daemon, "fetch_failed_run_tail"
+        ) as tail, patch.object(daemon, "run_gh") as gh:
+            daemon.scan_main_ci_failures(self.cfg, self.store)
+        tail.assert_not_called()
+        gh.assert_not_called()
+        count = self.store.conn.execute("SELECT COUNT(*) AS c FROM ci_incidents").fetchone()["c"]
+        self.assertEqual(count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,29 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(cfg.runtime_dir, (repo / ".claimd").resolve())
             self.assertEqual(cfg.test_cmd, "")
 
+    def test_paths_language_and_default_max_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".claimd.toml").write_text(
+                '[paths]\nruntime_dir="rt"\nworktree_root="wt"\n'
+                '[repo]\npr_language="en"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(repo, env={})
+            self.assertEqual(cfg.runtime_dir, (repo / "rt").resolve())
+            self.assertEqual(cfg.worktree_root, (repo / "wt").resolve())
+            self.assertEqual(cfg.pr_language, "en")
+            self.assertEqual(cfg.claude_max_turns, 80)
+            cfg2 = load_config(
+                repo,
+                env={
+                    "CLAIMD_RUNTIME_DIR": str(repo / "rt2"),
+                    "CLAIMD_PR_LANGUAGE": "zh",
+                },
+            )
+            self.assertEqual(cfg2.runtime_dir, (repo / "rt2").resolve())
+            self.assertEqual(cfg2.pr_language, "zh")
+
     def _branch_with_files(self, root: Path, names: list[str]) -> Path:
         wt = root / "wt"
         wt.mkdir()

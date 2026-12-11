@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Iterable
 
 from .config import Config, load_config
 from .db import TaskStore
@@ -125,14 +126,47 @@ def clean_issue_title(raw_title: str, issue_num: int) -> str:
     return title or f"resolve issue #{issue_num}"
 
 
-def branch_has_fix_commit(wt_path: Path, base_ref: str = "origin/main") -> bool:
+def branch_has_primary_commit(wt_path: Path, base_ref: str = "origin/main") -> bool:
     res = run_cmd(["git", "log", "--format=%s", f"{base_ref}..HEAD"], cwd=wt_path, check=False)
     if res.returncode != 0:
         return False
     return any(
-        re.match(r"^fix(?:\([^)]*\))?!?:", ln.strip())
+        re.match(r"^(?:fix|feat)(?:\([^)]*\))?!?:", ln.strip())
         for ln in res.stdout.splitlines()
     )
+
+
+# 兼容旧调用方；语义已扩展为 fix / feat 两种主提交。
+branch_has_fix_commit = branch_has_primary_commit
+
+
+def infer_commit_type(raw_title: str, labels: Iterable[str] = ()) -> str:
+    """按 Issue 标题的约定式前缀或标签推导首条提交 / PR 标题的类型。"""
+    subject = (raw_title or "").strip()
+    while True:
+        stripped = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", subject)
+        if stripped == subject:
+            break
+        subject = stripped
+    if re.match(r"^feat(?:\([^)]*\))?!?:", subject, flags=re.IGNORECASE):
+        return "feat"
+    if re.match(r"^fix(?:\([^)]*\))?!?:", subject, flags=re.IGNORECASE):
+        return "fix"
+    normalized = {str(label).strip().lower() for label in labels}
+    if normalized & {"enhancement", "feature"}:
+        return "feat"
+    return "fix"
+
+
+_CJK_PATTERN = re.compile(r"[\u4e00-\u9fff]")
+
+
+def resolve_prompt_language(cfg_lang: str, title: str, body: str) -> str:
+    """auto：含 CJK 字符视为中文仓库，否则用英文提示词。"""
+    lang = (cfg_lang or "auto").strip().lower()
+    if lang in {"en", "zh"}:
+        return lang
+    return "zh" if _CJK_PATTERN.search(f"{title or ''}\n{body or ''}") else "en"
 
 
 def completion_commit_message(
@@ -142,13 +176,14 @@ def completion_commit_message(
     raw_title: str,
     fix_rounds: int,
     base_ref: str = "origin/main",
+    labels: Iterable[str] = (),
 ) -> tuple[str, str]:
-    """Use fix: once per branch; all subsequent autonomous commits stay chore(claimd):."""
+    """Use fix:/feat: once per branch; later autonomous commits stay chore(claimd):."""
     if action == "resume_pr":
         return f"chore(claimd): address CI and review feedback for #{issue_num} (round {fix_rounds})", ""
-    if branch_has_fix_commit(wt_path, base_ref):
+    if branch_has_primary_commit(wt_path, base_ref):
         return f"chore(claimd): apply decision updates for #{issue_num}", ""
-    return f"fix: {clean_issue_title(raw_title, issue_num)}", f"Refs #{issue_num}"
+    return f"{infer_commit_type(raw_title, labels)}: {clean_issue_title(raw_title, issue_num)}", f"Refs #{issue_num}"
 
 
 def write_handoff(wt_path: Path, issue_num: int, summary: str, base_ref: str = "origin/main") -> None:
@@ -394,6 +429,11 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
     labels = [lb["name"] for lb in issue_detail.get("labels", [])]
     allow_flags = extract_allow_flags(labels)
     store.update_fields(issue_num, allow_flags=json.dumps(allow_flags))
+    prompt_language = resolve_prompt_language(
+        cfg.pr_language,
+        str(issue_detail.get("title") or ""),
+        str(issue_detail.get("body") or ""),
+    )
 
     try:
         remote_note = ""
@@ -417,12 +457,21 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 _wlog(f"remote sync merged human commits at {remote_sha[:8]}")
 
         if action == "fix":
-            prompt = UNTRUSTED_INPUT_GUARD + (
-                f"请排查并修复 GitHub Issue #{issue_num}：{issue_detail.get('title', '')}\n\n"
-                f"### Issue 详情\n{issue_detail.get('body') or '(无正文)'}\n\n"
-                f"### 当前已获人工豁免项\n{allow_flags or '无'}\n\n"
-                "完成后请简要说明根因与验证结果。"
-            )
+            if prompt_language == "en":
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    f"Investigate and fix GitHub Issue #{issue_num}: {issue_detail.get('title', '')}\n\n"
+                    f"### Issue details\n{issue_detail.get('body') or '(no body)'}\n\n"
+                    f"### Human-approved exceptions\n{allow_flags or 'none'}\n\n"
+                    "When done, briefly explain the root cause and verification results. "
+                    "Write your final root-cause and verification summary in English."
+                )
+            else:
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    f"请排查并修复 GitHub Issue #{issue_num}：{issue_detail.get('title', '')}\n\n"
+                    f"### Issue 详情\n{issue_detail.get('body') or '(无正文)'}\n\n"
+                    f"### 当前已获人工豁免项\n{allow_flags or '无'}\n\n"
+                    "完成后请简要说明根因与验证结果。"
+                )
             session_id, summary = invoke_claude(
                 cfg, wt_path, prompt, resume_session=None, headless_env=headless_env
             )
@@ -434,13 +483,23 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 review_bots=cfg.review_bots,
                 bot_login=cfg.bot_github_login,
             )
-            prompt = UNTRUSTED_INPUT_GUARD + (
-                f"人工已完成拍板并移除了 `status:needs-decision`。\n"
-                f"最新人工指示：\n{human_reply or '(无额外文字评论，按最新豁免标签放行)'}\n"
-                f"最新豁免标签：{allow_flags}\n"
-                "请基于现有代码继续完成修复并确保测试通过。"
-                f"{remote_note}"
-            )
+            if prompt_language == "en":
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    "A human has finished the decision and removed `status:needs-decision`.\n"
+                    f"Latest human instruction:\n{human_reply or '(no extra text comment; proceed with the latest allow:* labels)'}\n"
+                    f"Latest allow labels: {allow_flags}\n"
+                    "Continue from the existing code, complete the fix, and make sure tests pass. "
+                    "Write your final root-cause and verification summary in English."
+                    f"{remote_note}"
+                )
+            else:
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    f"人工已完成拍板并移除了 `status:needs-decision`。\n"
+                    f"最新人工指示：\n{human_reply or '(无额外文字评论，按最新豁免标签放行)'}\n"
+                    f"最新豁免标签：{allow_flags}\n"
+                    "请基于现有代码继续完成修复并确保测试通过。"
+                    f"{remote_note}"
+                )
             session_id, summary = invoke_claude(
                 cfg, wt_path, prompt, resume_session=session_id, headless_env=headless_env
             )
@@ -490,6 +549,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             str(issue_detail.get("title") or ""),
             int(task["fix_rounds"]),
             cfg.base_ref,
+            labels=labels,
         )
         commit_working_tree_if_dirty(wt_path, commit_subject, commit_body)
 
@@ -567,7 +627,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                         "--draft",
                         "--base", cfg.base_branch,
                         "--head", branch,
-                        "--title", f"fix: {clean_issue_title(str(issue_detail.get('title') or ''), issue_num)}",
+                        "--title", f"{infer_commit_type(str(issue_detail.get('title') or ''), labels)}: {clean_issue_title(str(issue_detail.get('title') or ''), issue_num)}",
                         "--body", pr_body,
                     ],
                     cwd=wt_path,
