@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from claimd import cli
+from claimd.db import TaskStore
 from claimd.templates import render_codeowners, write_github_templates
 
 
@@ -82,6 +84,85 @@ class CliTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
                 os.environ.pop("CLAIMD_REPO_ROOT", None)
+
+
+class StatusJsonTests(unittest.TestCase):
+    def _status(self, repo: Path, runtime: Path, as_json: bool) -> tuple[int, str]:
+        args = argparse.Namespace(repo=str(repo), json=as_json)
+        # The test runner may export CLAIMD_RUNTIME_DIR; keep each case isolated.
+        with patch.dict(os.environ, {"CLAIMD_RUNTIME_DIR": str(runtime)}):
+            return _run_stdout(cli.command_status, args)
+
+    def test_missing_db_emits_valid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            code, output = self._status(repo, repo / ".claimd", as_json=True)
+            self.assertEqual(code, 0)
+            payload = json.loads(output)
+            self.assertEqual(payload["tasks"], [])
+            self.assertEqual(payload["daemon"]["active_workers"], 0)
+            self.assertEqual(payload["daemon"]["closed_tasks"], 0)
+            self.assertIn("max_workers", payload["daemon"])
+            self.assertIn("db_path", payload["daemon"])
+
+    def test_empty_db_emits_empty_task_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            runtime = repo / ".claimd"
+            runtime.mkdir()
+            TaskStore(runtime / "state.db").close()
+            code, output = self._status(repo, runtime, as_json=True)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)["tasks"], [])
+
+    def test_populated_rows_include_required_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            runtime = repo / ".claimd"
+            runtime.mkdir()
+            store = TaskStore(runtime / "state.db")
+            try:
+                store.try_claim_issue(42, repo, [], lease_sec=600)
+                store.update_fields(42, status="PR_OPENED", pr_number=99)
+                task = store.get_task(42)
+            finally:
+                store.close()
+
+            code, output = self._status(repo, runtime, as_json=True)
+            self.assertEqual(code, 0)
+            payload = json.loads(output)
+            self.assertEqual(len(payload["tasks"]), 1)
+            entry = payload["tasks"][0]
+            self.assertEqual(
+                set(entry),
+                {"issue_number", "status", "pr_number", "epoch", "updated_at"},
+            )
+            self.assertEqual(entry["issue_number"], 42)
+            self.assertEqual(entry["status"], "PR_OPENED")
+            self.assertEqual(entry["pr_number"], 99)
+            self.assertEqual(entry["epoch"], 1)
+            self.assertEqual(entry["updated_at"], task["updated_at"])
+
+    def test_default_table_output_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            runtime = repo / ".claimd"
+            code, output = self._status(repo, runtime, as_json=False)
+            self.assertEqual(code, 0)
+            self.assertIn("No claimd tasks yet", output)
+
+            runtime.mkdir()
+            store = TaskStore(runtime / "state.db")
+            try:
+                store.try_claim_issue(7, repo, [], lease_sec=600)
+            finally:
+                store.close()
+            code, output = self._status(repo, runtime, as_json=False)
+            self.assertEqual(code, 0)
+            self.assertIn("ISSUE | STATUS", output)
+            self.assertIn("Active workers:", output)
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(output)
 
 
 class DoctorBotIdentityTests(unittest.TestCase):

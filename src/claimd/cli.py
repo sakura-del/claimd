@@ -257,14 +257,52 @@ def _lease_text(value: int | None) -> str:
     return f"{remaining // 60}m" if remaining else "expired"
 
 
+def _status_daemon(cfg: Config, active: int = 0, closed: int = 0) -> dict[str, object]:
+    return {
+        "repo_root": str(cfg.repo_root),
+        "db_path": str(cfg.db_path),
+        "max_workers": cfg.max_concurrent_workers,
+        "poll_interval_sec": cfg.poll_interval_sec,
+        "active_workers": active,
+        "closed_tasks": closed,
+    }
+
+
+def _status_task(row) -> dict[str, object]:
+    return {
+        "issue_number": row["issue_number"],
+        "status": row["status"],
+        "pr_number": row["pr_number"],
+        "epoch": row["epoch"],
+        "updated_at": row["updated_at"],
+    }
+
+
 def command_status(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo)
+    as_json = bool(getattr(args, "json", False))
     if not cfg.db_path.exists():
-        print(f"No claimd tasks yet ({cfg.db_path} does not exist).")
+        if as_json:
+            print(json.dumps({"daemon": _status_daemon(cfg), "tasks": []}, indent=2))
+        else:
+            print(f"No claimd tasks yet ({cfg.db_path} does not exist).")
         return 0
     store = TaskStore(cfg.db_path)
     try:
         rows = store.conn.execute("SELECT * FROM issue_tasks ORDER BY updated_at DESC").fetchall()
+        if as_json:
+            active = sum(1 for row in rows if is_pgid_alive(row["worker_pgid"]))
+            closed = sum(1 for row in rows if row["status"] == "CLOSED")
+            print(
+                json.dumps(
+                    {
+                        "daemon": _status_daemon(cfg, active, closed),
+                        "tasks": [_status_task(row) for row in rows],
+                    },
+                    indent=2,
+                )
+            )
+            return 0
         if not rows:
             print("No claimd tasks yet.")
             return 0
@@ -418,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.set_defaults(handler=command_doctor)
 
     status = sub.add_parser("status", help="show SQLite task and lease status")
+    status.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     status.set_defaults(handler=command_status)
 
     run = sub.add_parser("run", help="run one deterministic polling tick")
