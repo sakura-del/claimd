@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import subprocess
 import sys
@@ -211,6 +213,71 @@ class WorkerFailureHandlingTests(unittest.TestCase):
                 released.assert_not_called()
                 record.assert_not_called()
                 self.assertTrue(wt.exists())
+            finally:
+                store.close()
+
+
+class WorkerLifecycleLogTests(unittest.TestCase):
+    """execute_worker must emit lifecycle logs (start/runner/gate/PR_OPENED) without secrets."""
+
+    def test_lifecycle_logs_written_and_secrets_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(43, root / "wts", [], 60)
+                assert claimed is not None
+                wt = root / "wt43"
+                wt.mkdir()
+                store.update_fields(
+                    43,
+                    status="CLAIMED",
+                    branch_name="agent/issue-43",
+                    worktree_path=str(wt),
+                    worker_slot=0,
+                    worker_pgid=None,
+                )
+                detail = {"state": "OPEN", "labels": [], "title": "worker lifecycle", "body": "b"}
+                headless_env = {"GH_TOKEN": "secret-sentinel-token"}
+                run_mock = MagicMock(return_value=MagicMock(stdout="abc1234567890", returncode=0))
+
+                def fake_run_gh(args: list[str], cwd: Path | None = None, check: bool = True):
+                    if "list" in args:
+                        return MagicMock(stdout="[]", returncode=0)
+                    if "view" in args:
+                        return MagicMock(stdout='{"number": 7}', returncode=0)
+                    return MagicMock(stdout="", returncode=0)
+
+                buf = io.StringIO()
+                with patch.object(worker, "load_config", return_value=cfg), \
+                        patch.object(worker, "TaskStore", return_value=store), \
+                        patch.object(worker, "build_headless_env", return_value=headless_env), \
+                        patch.object(worker, "get_remote_branch_sha", return_value=""), \
+                        patch.object(worker, "get_issue_detail", return_value=detail), \
+                        patch.object(worker, "run_cmd", run_mock), \
+                        patch.object(worker, "commit_working_tree_if_dirty"), \
+                        patch.object(worker, "write_handoff"), \
+                        patch.object(worker, "invoke_claude",
+                                     return_value=("sid-1", "SUMMARY-TEXT")), \
+                        patch.object(worker, "run_quality_and_escalation_gates",
+                                     return_value=(0, "all good")), \
+                        patch.object(worker, "safe_push_branch", return_value=(True, "")), \
+                        patch.object(worker, "run_gh", side_effect=fake_run_gh), \
+                        patch.object(worker, "set_issue_status_label"), \
+                        patch.object(worker, "post_fsm_comment"), \
+                        contextlib.redirect_stdout(buf):
+                    worker.execute_worker("fix", 43, claimed["epoch"])
+
+                out = buf.getvalue()
+                self.assertTrue(out)
+                self.assertIn("start action=fix issue=#43", out)
+                self.assertIn("runner done session_id=sid-1", out)
+                self.assertIn("SUMMARY-TEXT", out)
+                self.assertIn("gate attempt=1 exit=0", out)
+                self.assertIn("PR_OPENED issue=#43 pr=#7 sha=abc12345", out)
+                self.assertNotIn("secret-sentinel-token", out)
             finally:
                 store.close()
 

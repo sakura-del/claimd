@@ -22,6 +22,13 @@ from .gh_client import (
     set_issue_status_label,
 )
 
+
+def _wlog(message: str) -> None:
+    """Worker lifecycle log line; daemon redirects worker stdout into logs/issue-*.log."""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"{ts} [claimd.worker] {message}", flush=True)
+
+
 def run_cmd(
     cmd: list[str] | str,
     cwd: Path,
@@ -250,6 +257,9 @@ def run_gate_with_retries(
     last_summary = ""
     for attempt in range(cfg.max_local_gate_retries + 1):
         returncode, output = run_quality_and_escalation_gates(cfg, wt_path, allow_flags, env)
+        _wlog(f"gate attempt={attempt + 1} exit={returncode}")
+        if returncode != 0:
+            _wlog(output[-2000:])
         if returncode == 0:
             return 0, output, session_id, last_summary
         if returncode in (10, 42):
@@ -294,6 +304,7 @@ def transition_needs_decision(
 ) -> None:
     if not store.verify_epoch(issue_num, epoch):
         return
+    _wlog(f"terminal state=NEEDS_DECISION issue=#{issue_num} epoch={epoch}")
     # 普通快进推送 WIP 分支保留现场；远端冲突时绝不覆盖人工提交
     if not skip_push:
         run_cmd(["git", "push", "-u", "origin", branch], cwd=wt_path, check=False)
@@ -317,6 +328,7 @@ def transition_released(
 ) -> None:
     if not store.verify_epoch(issue_num, epoch):
         return
+    _wlog(f"terminal state=RELEASED issue=#{issue_num} epoch={epoch}")
     cleanup_worktree(cfg.repo_root, wt_path)
     store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
     set_issue_status_label(cfg.repo_root, issue_num, "status:claim-ready")
@@ -334,6 +346,7 @@ def transition_failed(
     """连续失败熔断：不再退回待认领池，避免 daemon 立即重新认领造成无限重试。"""
     if not store.verify_epoch(issue_num, epoch):
         return
+    _wlog(f"terminal state=FAILED issue=#{issue_num} epoch={epoch}")
     cleanup_worktree(cfg.repo_root, wt_path)
     store.update_fields(issue_num, status="FAILED", worker_pgid=None)
     set_issue_status_label(cfg.repo_root, issue_num, "status:failed")
@@ -363,6 +376,11 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
     worker_slot = int(task.get("worker_slot") or 0)
     headless_env = build_headless_env(cfg, worker_slot)
 
+    _wlog(
+        f"start action={action} issue=#{issue_num} epoch={epoch} "
+        f"slot={worker_slot} branch={branch}"
+    )
+
     issue_detail = get_issue_detail(cfg.repo_root, issue_num)
     labels = [lb["name"] for lb in issue_detail.get("labels", [])]
     allow_flags = extract_allow_flags(labels)
@@ -371,8 +389,9 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
     try:
         remote_note = ""
         if action in ("resume_pr", "resume_decision"):
-            ok, _, remote_note = sync_remote_human_commits(wt_path, branch, issue_num)
+            ok, remote_sha, remote_note = sync_remote_human_commits(wt_path, branch, issue_num)
             if not ok:
+                _wlog(f"remote sync conflict at {remote_sha[:8]}")
                 write_handoff(wt_path, issue_num, remote_note, cfg.base_ref)
                 transition_needs_decision(
                     cfg,
@@ -385,6 +404,8 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                     skip_push=True,
                 )
                 return
+            if remote_note:
+                _wlog(f"remote sync merged human commits at {remote_sha[:8]}")
 
         if action == "fix":
             prompt = (
@@ -429,6 +450,10 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             )
         else:
             raise ValueError(f"未知 worker action: {action}")
+
+        _wlog(f"runner done session_id={session_id or '-'} summary_chars={len(summary)}")
+        _wlog("--- runner summary ---")
+        _wlog(summary[:4000])
 
         if not store.verify_epoch(issue_num, epoch):
             return
@@ -548,6 +573,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             worker_pgid=None,
             pr_number=pr_number,
         )
+        _wlog(f"PR_OPENED issue=#{issue_num} pr=#{pr_number} sha={head_sha[:8]}")
         set_issue_status_label(cfg.repo_root, issue_num, "status:pr-opened")
         post_fsm_comment(
             cfg.repo_root,
@@ -557,6 +583,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
         )
 
     except Exception as exc:
+        _wlog(f"error {type(exc).__name__}: {exc}")
         if store.verify_epoch(issue_num, epoch):
             preserve_worktree = action in ("resume_pr", "resume_decision") or bool(task.get("pr_number"))
             if preserve_worktree:
