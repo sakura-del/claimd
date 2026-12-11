@@ -129,5 +129,47 @@ class DoctorBotIdentityTests(unittest.TestCase):
             self.assertIn("[OK] Bot identity", output)
 
 
+class SystemdInstallTests(unittest.TestCase):
+    def test_working_directory_is_unquoted_absolute_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            home = Path(tmp) / "home"
+            home.mkdir()
+            args = argparse.Namespace(repo=str(repo), name="claimd-test")
+            with patch("claimd.cli.sys.platform", "linux"), \
+                    patch("claimd.cli.Path.home", return_value=home), \
+                    patch("claimd.cli.shutil.which", return_value="/usr/local/bin/claimd"):
+                code, _ = _run_stdout(cli.command_install_systemd, args)
+            self.assertEqual(code, 0)
+
+            unit_path = home / ".config" / "systemd" / "user" / "claimd-claimd-test.service"
+            unit = unit_path.read_text(encoding="utf-8")
+            working_dir_lines = [
+                line for line in unit.splitlines() if line.startswith("WorkingDirectory=")
+            ]
+            self.assertEqual(len(working_dir_lines), 1)
+            value = working_dir_lines[0].split("=", 1)[1]
+            self.assertFalse(value.startswith('"'), f"WorkingDirectory must not be quoted: {value}")
+            self.assertFalse(value.endswith('"'), f"WorkingDirectory must not be quoted: {value}")
+            self.assertTrue(Path(value).is_absolute(), f"WorkingDirectory must be absolute: {value}")
+
+            env_path_lines = [
+                line for line in unit.splitlines() if line.startswith("EnvironmentFile=")
+            ]
+            self.assertEqual(len(env_path_lines), 1)
+            env_value = env_path_lines[0].split("=", 1)[1]
+            self.assertFalse(env_value.startswith('"'), f"EnvironmentFile must not be quoted: {env_value}")
+
+            env = (home / ".config" / "claimd" / "claimd-test.env").read_text(encoding="utf-8")
+            path_hints = [line for line in env.splitlines() if line.startswith("# PATH=")]
+            self.assertEqual(len(path_hints), 1)
+            self.assertIn(".local/bin", path_hints[0].replace("\\", "/"))
+
+    def test_exec_start_token_quoting(self) -> None:
+        self.assertEqual(cli._systemd_escape("/usr/local/bin/claimd"), "/usr/local/bin/claimd")
+        self.assertEqual(cli._systemd_escape("/opt/my tools/claimd"), '"/opt/my tools/claimd"')
+
+
 if __name__ == "__main__":
     unittest.main()
