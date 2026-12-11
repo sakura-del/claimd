@@ -191,7 +191,6 @@ _MISSING_ISSUE_MARKERS = (
     "could not resolve to an issue",
     "issue not found",
     "no issue found",
-    "http 404",
 )
 
 

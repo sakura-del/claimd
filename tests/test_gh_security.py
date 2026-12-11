@@ -246,6 +246,15 @@ class MissingIssueDetailTests(unittest.TestCase):
         self.assertEqual(detail["state"], "UNKNOWN")
         self.assertFalse(detail["missing"])
 
+    def test_generic_http_404_is_not_treated_as_deleted_issue(self) -> None:
+        with patch(
+            "claimd.gh_client.run_gh",
+            return_value=self._result(1, stderr="HTTP 404: Not Found"),
+        ):
+            detail = get_issue_detail(Path("."), 99)
+        self.assertEqual(detail["state"], "UNKNOWN")
+        self.assertFalse(detail["missing"])
+
     def test_successful_view_still_parses_json(self) -> None:
         payload = {"number": 5, "state": "OPEN", "labels": [], "comments": []}
         with patch(
