@@ -243,6 +243,28 @@ def list_failed_base_runs(repo_root: Path, base_branch: str = "main") -> list[di
     return json.loads(res.stdout)
 
 
+def list_latest_base_runs(
+    repo_root: Path,
+    base_branch: str = "main",
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """最近若干条 base 分支 completed run（新→旧），用于判断某 workflow 是否已被更晚的绿跑取代。"""
+    res = run_gh(
+        [
+            "run", "list",
+            "--branch", base_branch,
+            "--status", "completed",
+            "--limit", str(limit),
+            "--json", "databaseId,workflowName,conclusion,headSha,url,createdAt",
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    return json.loads(res.stdout)
+
+
 def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -> tuple[str, str]:
     res = run_gh(["run", "view", str(run_id), "--log-failed"], cwd=repo_root, check=False)
     raw = (res.stdout or res.stderr or "").strip()

@@ -23,7 +23,7 @@ from .gh_client import (
     inspect_pr_status,
     latest_non_bot_comment_ts,
     list_claim_ready_issues,
-    list_failed_base_runs,
+    list_latest_base_runs,
     parse_iso_ts,
     post_fsm_comment,
     request_pr_reviewers,
@@ -116,13 +116,21 @@ def get_worktree_last_activity_ts(wt_path: Path) -> int:
 def scan_main_ci_failures(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
     now = time.time()
     lookback_before = now - cfg.ci_lookback_hours * 3600
-    runs = list_failed_base_runs(cfg.repo_root, cfg.base_branch)
-    for r in runs:
+    latest_runs = list_latest_base_runs(cfg.repo_root, cfg.base_branch)
+    latest_by_workflow: dict[str, dict] = {}
+    for run in latest_runs:  # gh 返回新→旧：首条即该 workflow 最近一次 completed run
+        latest_by_workflow.setdefault(run.get("workflowName", "CI"), run)
+
+    for wf_name, r in latest_by_workflow.items():
+        # 最新一次已成功：更早的历史 failure 已被绿跑取代，不再建单。
+        if r.get("conclusion") == "success":
+            continue
+        if r.get("conclusion") != "failure":
+            continue
         created_ts = parse_iso_ts(r.get("createdAt"))
         if created_ts is not None and created_ts < lookback_before:
             continue  # 历史陈旧失败不自动开单，避免首次启用时批量刷单
         run_id = int(r["databaseId"])
-        wf_name = r.get("workflowName", "CI")
         fp, log_tail = fetch_failed_run_tail(cfg.repo_root, run_id)
         full_fp = f"{wf_name}:{fp}"
 
@@ -265,6 +273,27 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
         latest_activity = max(commit_ts, comment_ts)
 
         if t["status"] == "CLAIMED":
+            # 重启/崩溃遗留：worker PGID 已死时立刻回收，避免卡满 90 分钟租约。
+            pgid = t["worker_pgid"]
+            claimed_at = int(t["claimed_at"] or 0)
+            if pgid is not None and not is_pgid_alive(pgid) and now - claimed_at >= 30:
+                if dry_run:
+                    log.info(
+                        "[DryRun] Would release stale CLAIMED lease for issue #%d (PGID %s dead)",
+                        issue_num,
+                        pgid,
+                    )
+                    continue
+                log.warning(
+                    "Issue #%d worker PGID %s is no longer alive; releasing stale CLAIMED lease",
+                    issue_num,
+                    pgid,
+                )
+                store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
+                if detail.get("state") == "OPEN":
+                    set_issue_status_label(cfg.repo_root, issue_num, "status:claim-ready")
+                continue
+
             # 若有新提交或评论活跃，顺延软租约
             if latest_activity > t["claimed_at"] and latest_activity + cfg.lease_duration_sec > t["lease_until"]:
                 if not dry_run:

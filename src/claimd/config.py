@@ -58,6 +58,7 @@ class Config:
     trusted_users: list[str] = field(default_factory=list)
     auto_assign_bot: bool = False
     maintainers: list[str] = field(default_factory=list)
+    pr_language: str = "auto"
 
     poll_interval_sec: int = 60
     max_concurrent_workers: int = 2
@@ -68,7 +69,7 @@ class Config:
     ci_lookback_hours: int = 72
 
     claude_timeout_sec: int = 5100
-    claude_max_turns: int = 45
+    claude_max_turns: int = 80
     claude_model: str = ""
     claude_strict_mcp: bool = True
     claude_mcp_config: str = ""
@@ -95,6 +96,8 @@ class Config:
 
     def __post_init__(self) -> None:
         self.repo_root = Path(self.repo_root).expanduser().resolve()
+        lang = str(self.pr_language or "auto").strip().lower()
+        self.pr_language = lang if lang in {"auto", "en", "zh"} else "auto"
         self.runtime_dir = Path(self.runtime_dir or self.repo_root / ".claimd").expanduser().resolve()
         self.worktree_root = Path(
             self.worktree_root or self.repo_root.parent / "claimd-worktrees"
@@ -131,6 +134,7 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_TRUSTED_USERS": ("trusted_users", "list"),
     "CLAIMD_AUTO_ASSIGN_BOT": ("auto_assign_bot", "bool"),
     "CLAIMD_MAINTAINERS": ("maintainers", "list"),
+    "CLAIMD_PR_LANGUAGE": ("pr_language", "str"),
     "CLAIMD_CI_LOOKBACK_HOURS": ("ci_lookback_hours", "int"),
     "CLAIMD_POLL_INTERVAL": ("poll_interval_sec", "int"),
     "CLAIMD_MAX_WORKERS": ("max_concurrent_workers", "int"),
@@ -186,6 +190,7 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "trusted_users": "trusted_users",
             "auto_assign_bot": "auto_assign_bot",
             "maintainers": "maintainers",
+            "pr_language": "pr_language",
         },
         "daemon": {
             "poll_interval_sec": "poll_interval_sec", "max_workers": "max_concurrent_workers",
@@ -210,6 +215,7 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "custom_script": "custom_script", "max_local_retries": "max_local_gate_retries",
         },
         "isolation": {"port_base": "port_base", "worktree_init_cmd": "worktree_init_cmd"},
+        "paths": {"runtime_dir": "runtime_dir", "worktree_root": "worktree_root"},
         "runner": {"provider": "runner_provider"},
     }
     for section, fields in section_fields.items():
@@ -219,6 +225,15 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
         for key, field_name in fields.items():
             if key in section_data:
                 values[field_name] = section_data[key]
+
+    # [paths] 中的相对路径按仓库根解析，避免依赖进程 CWD。
+    for path_key in ("runtime_dir", "worktree_root"):
+        raw_path = values.get(path_key)
+        if raw_path:
+            resolved = Path(str(raw_path)).expanduser()
+            if not resolved.is_absolute():
+                resolved = root / resolved
+            values[path_key] = resolved
 
     overrides = os.environ if env is None else env
     explicit_root = repo_root is not None

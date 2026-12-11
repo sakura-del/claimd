@@ -13,6 +13,8 @@ from claimd.worker import (
     clean_issue_title,
     commit_working_tree_if_dirty,
     completion_commit_message,
+    infer_commit_type,
+    resolve_prompt_language,
 )
 
 
@@ -72,6 +74,56 @@ class CommitAndTitleTests(unittest.TestCase):
             subjects = git(wt, "log", "--format=%s", "origin/main..HEAD").splitlines()
             self.assertEqual(sum(s.startswith("fix:") for s in subjects), 1)
             self.assertEqual(sum(s.startswith("chore(claimd):") for s in subjects), 2)
+
+    def test_infer_commit_type_from_title_and_labels(self) -> None:
+        self.assertEqual(infer_commit_type("feat(cli): add --json"), "feat")
+        self.assertEqual(infer_commit_type("[Enhancement] expose json", ["enhancement"]), "feat")
+        self.assertEqual(infer_commit_type("Fix crash on startup"), "fix")
+        self.assertEqual(infer_commit_type("Improve docs"), "fix")
+
+    def test_resolve_prompt_language_auto(self) -> None:
+        self.assertEqual(resolve_prompt_language("auto", "Add --json flag", "English body"), "en")
+        self.assertEqual(resolve_prompt_language("auto", "新增 JSON 输出", "中文正文"), "zh")
+        self.assertEqual(resolve_prompt_language("en", "中文标题", "中文正文"), "en")
+        self.assertEqual(resolve_prompt_language("zh", "English only", "body"), "zh")
+        self.assertEqual(resolve_prompt_language("bogus", "中文标题", ""), "zh")
+
+    def test_enhancement_issue_opens_feat_commit_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin.git"
+            seed = root / "seed"
+            wt = root / "worker"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+            git(seed, "config", "user.name", "Test User")
+            git(seed, "config", "user.email", "test@example.invalid")
+            (seed / "README.md").write_text("base\n", encoding="utf-8")
+            git(seed, "add", "README.md")
+            git(seed, "commit", "-m", "chore: base")
+            git(seed, "branch", "-M", "main")
+            git(seed, "push", "-u", "origin", "main")
+            subprocess.run(["git", "clone", str(origin), str(wt)], check=True, capture_output=True)
+            git(wt, "config", "user.name", "Test User")
+            git(wt, "config", "user.email", "test@example.invalid")
+            git(wt, "checkout", "-b", "agent/issue-153")
+
+            (wt / "feature.txt").write_text("feat\n", encoding="utf-8")
+            subject, body = completion_commit_message(
+                wt, "fix", 153, "feat(cli): add --json flag", 0, labels=["enhancement"]
+            )
+            self.assertEqual(subject, "feat: add --json flag")
+            self.assertEqual(body, "Refs #153")
+            commit_working_tree_if_dirty(wt, subject, body)
+
+            (wt / "followup.txt").write_text("follow\n", encoding="utf-8")
+            followup, _ = completion_commit_message(wt, "resume_decision", 153, "add --json flag", 0)
+            self.assertTrue(followup.startswith("chore(claimd):"))
+            commit_working_tree_if_dirty(wt, followup)
+
+            subjects = git(wt, "log", "--format=%s", "origin/main..HEAD").splitlines()
+            self.assertEqual(sum(s.startswith("feat:") for s in subjects), 1)
+            self.assertEqual(sum(s.startswith("chore(claimd):") for s in subjects), 1)
 
 
 if __name__ == "__main__":
