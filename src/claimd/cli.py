@@ -322,6 +322,17 @@ def _systemd_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _systemd_escape(value: str) -> str:
+    """Quote one ExecStart token only when systemd would split or mangle it.
+
+    systemd 255 rejects a quoted WorkingDirectory= ("path is not absolute"), and an
+    unquoted ExecStart= token is only ambiguous when it contains whitespace or quotes.
+    """
+    if value and not any(ch.isspace() for ch in value) and '"' not in value and "\\" not in value:
+        return value
+    return _systemd_quote(value)
+
+
 def command_install_systemd(args: argparse.Namespace) -> int:
     if not sys.platform.startswith("linux"):
         print("[FAIL] install-systemd is supported only on Linux", file=sys.stderr)
@@ -337,8 +348,11 @@ def command_install_systemd(args: argparse.Namespace) -> int:
     unit_dir.mkdir(parents=True, exist_ok=True)
     env_path = config_dir / f"{slug}.env"
     if not env_path.exists():
+        user_bin = Path.home() / ".local" / "bin"
         env_path.write_text(
             f"CLAIMD_REPO_ROOT={_systemd_quote(str(cfg.repo_root))}\n"
+            f"# PATH={user_bin}:/usr/local/bin:/usr/bin:/bin\n"
+            "# ^ systemd 默认 PATH 不含 ~/.local/bin（uv tool / claude 常见安装位置），需要时取消注释。\n"
             "# CLAIMD_DB_URL_TEMPLATE=\"postgresql://user:password@host/db_{slot}\"\n",
             encoding="utf-8",
             newline="\n",
@@ -349,11 +363,9 @@ def command_install_systemd(args: argparse.Namespace) -> int:
         print(f"[SKIP] {env_path} already exists")
 
     executable = shutil.which("claimd")
-    command = (
-        _systemd_quote(executable)
-        if executable
-        else f"{_systemd_quote(sys.executable)} -m claimd.cli"
-    )
+    tokens = [executable] if executable else [sys.executable, "-m", "claimd.cli"]
+    tokens.extend(["-C", str(cfg.repo_root), "daemon"])
+    command = " ".join(_systemd_escape(token) for token in tokens)
     unit_path = unit_dir / f"claimd-{slug}.service"
     unit_path.write_text(
         f"""[Unit]
@@ -363,10 +375,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory={_systemd_quote(str(cfg.repo_root))}
+WorkingDirectory={cfg.repo_root}
 EnvironmentFile={env_path}
 Environment=PYTHONUNBUFFERED=1
-ExecStart={command} -C {_systemd_quote(str(cfg.repo_root))} daemon
+ExecStart={command}
 Restart=always
 RestartSec=10
 
