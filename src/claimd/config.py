@@ -84,6 +84,10 @@ class Config:
     docs_cmd: str = ""
     custom_script: str = ""
     max_local_gate_retries: int = 2
+    gate_timeout_sec: int = 300
+    max_changed_lines: int = 800
+    max_file_size_kb: int = 2048
+    secret_scan: bool = True
 
     port_base: int = 21000
     db_url_template: str = ""
@@ -157,6 +161,10 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_DOCS_CMD": ("docs_cmd", "str"),
     "CLAIMD_CUSTOM_SCRIPT": ("custom_script", "str"),
     "CLAIMD_MAX_LOCAL_RETRIES": ("max_local_gate_retries", "int"),
+    "CLAIMD_GATE_TIMEOUT_SEC": ("gate_timeout_sec", "int"),
+    "CLAIMD_MAX_CHANGED_LINES": ("max_changed_lines", "int"),
+    "CLAIMD_MAX_FILE_SIZE_KB": ("max_file_size_kb", "int"),
+    "CLAIMD_SECRET_SCAN": ("secret_scan", "bool"),
     "CLAIMD_PORT_BASE": ("port_base", "int"),
     "CLAIMD_WORKTREE_INIT_CMD": ("worktree_init_cmd", "str"),
     "CLAIMD_DB_URL_TEMPLATE": ("db_url_template", "str"),
@@ -213,6 +221,8 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "ci_protected_paths": "ci_protected_paths",
             "nix_hash_check": "nix_hash_check", "test_cmd": "test_cmd", "docs_cmd": "docs_cmd",
             "custom_script": "custom_script", "max_local_retries": "max_local_gate_retries",
+            "gate_timeout_sec": "gate_timeout_sec", "max_changed_lines": "max_changed_lines",
+            "max_file_size_kb": "max_file_size_kb", "secret_scan": "secret_scan",
         },
         "isolation": {"port_base": "port_base", "worktree_init_cmd": "worktree_init_cmd"},
         "paths": {"runtime_dir": "runtime_dir", "worktree_root": "worktree_root"},

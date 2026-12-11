@@ -58,7 +58,9 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(cfg2.runtime_dir, (repo / "rt2").resolve())
             self.assertEqual(cfg2.pr_language, "zh")
 
-    def _branch_with_files(self, root: Path, names: list[str]) -> Path:
+    def _branch_with_files(
+        self, root: Path, names: list[str], contents: dict[str, str] | None = None
+    ) -> Path:
         wt = root / "wt"
         wt.mkdir()
         git(wt, "init", "-b", "main")
@@ -73,7 +75,7 @@ class ConfigAndGateTests(unittest.TestCase):
         for name in names:
             path = wt / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("changed\n", encoding="utf-8")
+            path.write_text((contents or {}).get(name, "changed\n"), encoding="utf-8")
         git(wt, "add", ".")
         git(wt, "commit", "-m", "fix: change files")
         return wt
@@ -185,6 +187,124 @@ class ConfigAndGateTests(unittest.TestCase):
             code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
             self.assertEqual(code, 42)
             self.assertIn("allow:docs", message)
+
+    def test_gate_hardening_config_defaults_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".claimd.toml").write_text(
+                "[gates]\ngate_timeout_sec=45\nmax_changed_lines=120\n"
+                "max_file_size_kb=512\nsecret_scan=false\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(repo, env={})
+            self.assertEqual(cfg.gate_timeout_sec, 45)
+            self.assertEqual(cfg.max_changed_lines, 120)
+            self.assertEqual(cfg.max_file_size_kb, 512)
+            self.assertFalse(cfg.secret_scan)
+            cfg_env = load_config(
+                repo,
+                env={
+                    "CLAIMD_GATE_TIMEOUT_SEC": "9",
+                    "CLAIMD_MAX_CHANGED_LINES": "11",
+                    "CLAIMD_MAX_FILE_SIZE_KB": "33",
+                    "CLAIMD_SECRET_SCAN": "true",
+                },
+            )
+            self.assertEqual(cfg_env.gate_timeout_sec, 9)
+            self.assertEqual(cfg_env.max_changed_lines, 11)
+            self.assertEqual(cfg_env.max_file_size_kb, 33)
+            self.assertTrue(cfg_env.secret_scan)
+        with tempfile.TemporaryDirectory() as empty:
+            defaults = load_config(Path(empty), env={})
+            self.assertEqual(defaults.gate_timeout_sec, 300)
+            self.assertEqual(defaults.max_changed_lines, 800)
+            self.assertEqual(defaults.max_file_size_kb, 2048)
+            self.assertTrue(defaults.secret_scan)
+
+    def test_gate_timeout_returns_124(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(Path(tmp), ["a.txt"])
+            cfg = load_config(wt, env={})
+            object.__setattr__(
+                cfg, "custom_script", f'{sys.executable} -c "import time; time.sleep(5)"'
+            )
+            object.__setattr__(cfg, "gate_timeout_sec", 1)
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 124)
+            self.assertIn("GATE_TIMEOUT", message)
+
+    def test_changed_line_limit_returns_42_with_allow_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(Path(tmp), ["a.txt", "b.txt"])
+            cfg = load_config(wt, env={})
+            object.__setattr__(cfg, "max_changed_lines", 1)
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("line count", message)
+            self.assertIn("allow:large-diff", message)
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:large-diff"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+
+    def test_large_file_returns_42_with_allow_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp), ["assets/big.bin"], contents={"assets/big.bin": "x" * 3072}
+            )
+            cfg = load_config(wt, env={})
+            object.__setattr__(cfg, "max_file_size_kb", 1)
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("file size", message)
+            self.assertIn("assets/big.bin", message)
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:large-diff"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+
+    def test_secret_scan_returns_42_without_echoing_value(self) -> None:
+        token = "ghp_" + "A" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp), ["leak.py"], contents={"leak.py": f"TOKEN = '{token}'\n"}
+            )
+            cfg = load_config(wt, env={})
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:secrets", message)
+            self.assertIn("leak.py", message)
+            self.assertIn("github_token", message)
+            self.assertNotIn(token, message)
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:secrets"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+            object.__setattr__(cfg, "secret_scan", False)
+            code, _ = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 0)
+
+    def test_custom_script_is_protected_like_ci_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp),
+                ["scripts/gate.sh"],
+                contents={"scripts/gate.sh": "exit 0\n"},
+            )
+            cfg = load_config(wt, env={})
+            object.__setattr__(cfg, "custom_script", "bash scripts/gate.sh")
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:ci", message)
+            code, _ = run_quality_and_escalation_gates(cfg, wt, ["allow:ci"], os.environ.copy())
+            self.assertEqual(code, 0)
+            # 绝对路径写法也要识别为仓库内脚本。
+            object.__setattr__(
+                cfg, "custom_script", f"bash {wt / 'scripts/gate.sh'}"
+            )
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:ci", message)
 
 
 if __name__ == "__main__":

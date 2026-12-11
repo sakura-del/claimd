@@ -37,6 +37,7 @@ REQUIRED_LABELS = {
     "allow:docs": "C2E0C6",
     "allow:ci": "C2E0C6",
     "allow:nix": "C2E0C6",
+    "allow:secrets": "C2E0C6",
 }
 
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
