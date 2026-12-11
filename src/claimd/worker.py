@@ -426,6 +426,10 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
     )
 
     issue_detail = get_issue_detail(cfg.repo_root, issue_num)
+    if issue_detail.get("missing") or issue_detail.get("state") == "UNKNOWN":
+        # Issue 已删除或 gh 瞬时故障：不启动会话，避免基于空上下文执行。
+        _wlog(f"issue detail unavailable for issue=#{issue_num}; aborting worker start")
+        return
     labels = [lb["name"] for lb in issue_detail.get("labels", [])]
     allow_flags = extract_allow_flags(labels)
     store.update_fields(issue_num, allow_flags=json.dumps(allow_flags))

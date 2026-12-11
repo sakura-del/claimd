@@ -185,15 +185,61 @@ def list_claim_ready_issues(repo_root: Path) -> list[dict[str, Any]]:
     return items
 
 
+# `gh` 对已删除/已转移的 Issue 的稳定报错特征（GraphQL 404）。
+# 只匹配"Issue 不存在"，绝不把仓库不可访问等全局故障误判为单条 Issue 被删除。
+_MISSING_ISSUE_MARKERS = (
+    "could not resolve to an issue",
+    "issue not found",
+    "no issue found",
+)
+
+
+def _looks_like_missing_issue(stderr: str | None) -> bool:
+    text = (stderr or "").lower()
+    return any(marker in text for marker in _MISSING_ISSUE_MARKERS)
+
+
+def _synthetic_issue_detail(issue_number: int, state: str, *, missing: bool) -> dict[str, Any]:
+    """构造 `gh issue view` 失败时的合成详情，供上层按状态统一处理。"""
+    return {
+        "number": issue_number,
+        "state": state,
+        "title": "",
+        "body": "",
+        "labels": [],
+        "assignees": [],
+        "comments": [],
+        "updatedAt": None,
+        "missing": missing,
+    }
+
+
 def get_issue_detail(repo_root: Path, issue_number: int) -> dict[str, Any]:
+    """读取 Issue 详情；已删除/不存在的 Issue 以 `CLOSED` 合成态返回，避免中断 tick。
+
+    `gh` 非零退出不再抛 `CalledProcessError`：
+    - 明确"Issue 不存在"（删除/转移）-> 合成 `state=CLOSED, missing=True`，
+      上层据此回收陈旧任务行；
+    - 其他瞬时故障（网络、鉴权、仓库不可访问）-> 合成 `state=UNKNOWN`，
+      上层跳过本轮处理，绝不误标为 CLOSED。
+    """
     res = run_gh(
         [
             "issue", "view", str(issue_number),
             "--json", "number,state,title,body,labels,assignees,comments,updatedAt",
         ],
         cwd=repo_root,
+        check=False,
     )
-    return json.loads(res.stdout)
+    if res.returncode != 0:
+        if _looks_like_missing_issue(res.stderr):
+            return _synthetic_issue_detail(issue_number, "CLOSED", missing=True)
+        return _synthetic_issue_detail(issue_number, "UNKNOWN", missing=False)
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        # 返回内容不可解析时按瞬时故障处理，避免把任务误判为已关闭。
+        return _synthetic_issue_detail(issue_number, "UNKNOWN", missing=False)
 
 
 def latest_non_bot_comment_ts(
