@@ -209,6 +209,43 @@ class DoctorBotIdentityTests(unittest.TestCase):
             )
             self.assertIn("[OK] Bot identity", output)
 
+    def test_doctor_warns_on_broad_classic_pat_scopes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".claimd.toml").write_text('[repo]\nbot_login = "claimd-bot"\n', encoding="utf-8")
+            fake_run = MagicMock(
+                return_value=MagicMock(
+                    returncode=0,
+                    stdout="Logged in\n  - Token scopes: 'repo', 'read:org'\n",
+                    stderr="",
+                )
+            )
+            with patch("claimd.cli.shutil.which", return_value="/usr/bin/tool"), \
+                    patch("claimd.cli._run", fake_run), \
+                    patch("claimd.cli.get_authenticated_login", return_value="claimd-bot"), \
+                    patch("claimd.cli.sys.platform", "win32"):
+                _, output = _run_stdout(cli.command_doctor, argparse.Namespace(repo=str(repo)))
+            self.assertIn("[WARN] gh token scopes", output)
+            self.assertIn("repo", output)
+
+    def test_doctor_no_scope_warning_for_fine_grained_pat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / ".claimd.toml").write_text('[repo]\nbot_login = "claimd-bot"\n', encoding="utf-8")
+            fake_run = MagicMock(
+                return_value=MagicMock(
+                    returncode=0,
+                    stdout="Logged in\n  - Token scopes: 'public_repo'\n",
+                    stderr="",
+                )
+            )
+            with patch("claimd.cli.shutil.which", return_value="/usr/bin/tool"), \
+                    patch("claimd.cli._run", fake_run), \
+                    patch("claimd.cli.get_authenticated_login", return_value="claimd-bot"), \
+                    patch("claimd.cli.sys.platform", "win32"):
+                _, output = _run_stdout(cli.command_doctor, argparse.Namespace(repo=str(repo)))
+            self.assertNotIn("gh token scopes", output)
+
 
 class SystemdInstallTests(unittest.TestCase):
     def test_working_directory_is_unquoted_absolute_path(self) -> None:

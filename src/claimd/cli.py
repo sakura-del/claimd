@@ -173,6 +173,20 @@ def _check(results: list[tuple[str, str, str]], level: str, name: str, detail: s
     print(f"[{level}] {name}: {detail}")
 
 
+_BROAD_CLASSIC_SCOPES = {"repo", "admin:org", "delete_repo", "write:org", "admin:public_key"}
+
+
+def _broad_classic_scopes(auth_output: str) -> list[str]:
+    """Return any overly broad classic PAT scopes found in `gh auth status` output."""
+    for line in auth_output.splitlines():
+        if "token scopes:" not in line.lower():
+            continue
+        _, _, raw_scopes = line.partition(":")
+        scopes = [s.strip().strip("'\"") for s in raw_scopes.split(",") if s.strip()]
+        return [s for s in scopes if s in _BROAD_CLASSIC_SCOPES]
+    return []
+
+
 def command_doctor(args: argparse.Namespace) -> int:
     results: list[tuple[str, str, str]] = []
     _check(
@@ -187,7 +201,17 @@ def command_doctor(args: argparse.Namespace) -> int:
 
     if shutil.which("gh"):
         auth = _run(["gh", "auth", "status"])
-        _check(results, "OK" if auth.returncode == 0 else "FAIL", "gh auth", (auth.stderr or auth.stdout).strip().splitlines()[-1] if (auth.stderr or auth.stdout).strip() else "unknown")
+        auth_text = (auth.stderr or auth.stdout).strip()
+        _check(results, "OK" if auth.returncode == 0 else "FAIL", "gh auth", auth_text.splitlines()[-1] if auth_text else "unknown")
+        if auth.returncode == 0:
+            broad = _broad_classic_scopes(f"{auth.stdout}\n{auth.stderr}")
+            if broad:
+                _check(
+                    results,
+                    "WARN",
+                    "gh token scopes",
+                    f"broad classic PAT scopes ({', '.join(broad)}); prefer a fine-grained PAT scoped to target repos (Contents, Issues, Pull requests)",
+                )
     if shutil.which("claude"):
         version = _run(["claude", "--version"])
         _check(results, "OK" if version.returncode == 0 else "FAIL", "Claude Code", (version.stdout or version.stderr).strip())
