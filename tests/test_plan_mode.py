@@ -6,6 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 import claimd.daemon as daemon
 import claimd.worker as worker
 from claimd.db import TaskStore
@@ -107,6 +111,39 @@ class PlanWorkerTests(unittest.TestCase):
         commit.assert_not_called()
         push.assert_not_called()
 
+    def test_plan_over_budget_does_not_commit_checkpoint(self) -> None:
+        self.cfg.max_cost_per_issue_usd = 0.01
+        issue = {
+            "number": 32,
+            "title": "Add plan mode",
+            "body": "Design first.",
+            "labels": [{"name": "mode:plan"}],
+            "state": "OPEN",
+        }
+        with patch.object(worker, "load_config", return_value=self.cfg), patch.object(
+            worker, "TaskStore", return_value=self.store
+        ), patch.object(worker, "build_headless_env", return_value={}), patch.object(
+            worker, "get_remote_branch_sha", return_value=""
+        ), patch.object(
+            worker, "get_issue_detail", return_value=issue
+        ), patch.object(
+            worker,
+            "invoke_claude",
+            return_value=("sid-plan", "## Plan", 0.5, 4),
+        ), patch.object(worker, "write_handoff"), patch.object(
+            worker, "post_fsm_comment"
+        ), patch.object(worker, "set_issue_status_label"), patch.object(
+            worker, "commit_working_tree_if_dirty"
+        ) as commit, patch.object(
+            worker, "safe_push_branch"
+        ) as push:
+            worker.execute_worker("plan", 32, self.claimed["epoch"])
+
+        task = self.store.get_task(32)
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        commit.assert_not_called()
+        push.assert_not_called()
+
 
 class PlanDecisionResumeTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -202,8 +239,13 @@ class ReadOnlyRunnerTests(unittest.TestCase):
         read_only_cmd = ClaudeRunner(cfg, read_only=True)._build_command("prompt", None)
         self.assertNotIn("Edit", read_only_cmd)
         self.assertNotIn("Write", read_only_cmd)
+        self.assertNotIn("Bash(uv run:*)", read_only_cmd)
+        self.assertNotIn("Bash(pytest:*)", read_only_cmd)
+        self.assertNotIn("Bash(npm run:*)", read_only_cmd)
+        self.assertNotIn("Bash(alembic:*)", read_only_cmd)
         self.assertNotIn("Bash(bash scripts/gate.sh:*)", read_only_cmd)
         self.assertIn("Read", read_only_cmd)
+        self.assertIn("Bash(git diff:*)", read_only_cmd)
 
         default_cmd = ClaudeRunner(cfg)._build_command("prompt", None)
         self.assertIn("Edit", default_cmd)

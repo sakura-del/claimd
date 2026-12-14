@@ -53,9 +53,13 @@ ALLOWED_TOOLS = (
     "Bash(npm run:*)", "Bash(pnpm run:*)", "Bash(pnpm test:*)", "Bash(pnpm typecheck:*)",
     "Bash(npx vitest run:*)",
 )
-# `mode:plan` 只读规划：去掉写文件工具，并禁止注入仓库内脚本执行入口，
-# 避免“只出计划”阶段顺手改代码或跑会写盘的测试。
-READ_ONLY_TOOLS = tuple(tool for tool in ALLOWED_TOOLS if tool not in ("Edit", "Write"))
+# `mode:plan` 只读规划：只允许读文件与只读 git 查看；没有 Edit/Write，
+# 也不保留 `uv run` / `npm run` / `pytest` / `alembic` 这类能执行仓库代码、
+# 间接写盘或改状态的 shell 入口。
+READ_ONLY_TOOLS = (
+    "Read", "Glob", "Grep",
+    "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
+)
 TRANSIENT_FAILURE_MARKERS = (
     "econnreset", "connection dropped", "connection error", "socket hang up",
     "etimedout", "econnrefused", "epipe", "ssl_error", "ssl error", "fetch failed",

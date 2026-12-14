@@ -131,6 +131,10 @@ def _rest_get(repo_root: Path, path: str) -> Any | None:
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
             return cached
+        if exc.code in (401, 403):
+            # 长驻 daemon 可能在启动时缓存了旧 token；认证失败后清掉，
+            # 下一次 tick 重新从 env / `gh auth token` 读取。
+            _HTTP_TOKEN.pop("token", None)
         return None
     except Exception:
         return None
@@ -427,6 +431,25 @@ def list_latest_base_runs(
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """最近若干条 base 分支 completed run（新→旧），用于判断某 workflow 是否已被更晚的绿跑取代。"""
+    slug = _repo_slug(repo_root) if _gh_token(repo_root) else None
+    if slug is not None:
+        data = _rest_get(
+            repo_root,
+            f"/repos/{slug[0]}/{slug[1]}/actions/runs"
+            f"?branch={urllib.parse.quote(base_branch)}&status=completed&per_page={limit}",
+        )
+        if isinstance(data, dict) and isinstance(data.get("workflow_runs"), list):
+            return [
+                {
+                    "databaseId": run.get("id"),
+                    "workflowName": run.get("name") or "",
+                    "conclusion": run.get("conclusion") or "",
+                    "headSha": run.get("head_sha") or "",
+                    "url": run.get("html_url") or "",
+                    "createdAt": run.get("created_at") or "",
+                }
+                for run in data["workflow_runs"]
+            ]
     res = run_gh(
         [
             "run", "list",
