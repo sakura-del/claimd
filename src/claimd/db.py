@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS task_usage (
     num_turns           INTEGER NOT NULL DEFAULT 0,
     created_at          INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pr_triages (
+    pr_number           INTEGER PRIMARY KEY,
+    last_triaged_sha    TEXT NOT NULL,               -- 按 head_sha 去重；新 push 自动重审
+    verdict             TEXT NOT NULL,               -- MERGE_READY | NEEDS_FIXES | LOW_VALUE | NEEDS_DECISION
+    hard_flags          TEXT NOT NULL DEFAULT '[]',  -- 命中确定性硬门禁项（JSON 列表）
+    cost_usd            REAL NOT NULL DEFAULT 0.0,
+    num_turns           INTEGER NOT NULL DEFAULT 0,
+    triaged_at          INTEGER NOT NULL
+);
 """
 
 
@@ -330,6 +340,54 @@ class TaskStore:
             "SELECT total_cost_usd FROM issue_tasks WHERE issue_number = ?", (issue_number,)
         ).fetchone()
         return float(row["total_cost_usd"]) if row else 0.0
+
+    def get_pr_triage(self, pr_number: int) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM pr_triages WHERE pr_number = ?", (int(pr_number),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def record_pr_triage(
+        self,
+        pr_number: int,
+        sha: str,
+        verdict: str,
+        hard_flags: list[str],
+        cost_usd: float,
+        num_turns: int,
+    ) -> None:
+        """按 PR 记录最近一次预审结果；同一 PR 重审时覆盖旧行，保留最新 SHA。"""
+        now = int(time.time())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO pr_triages (
+                    pr_number, last_triaged_sha, verdict, hard_flags,
+                    cost_usd, num_turns, triaged_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pr_number) DO UPDATE SET
+                    last_triaged_sha = excluded.last_triaged_sha,
+                    verdict = excluded.verdict,
+                    hard_flags = excluded.hard_flags,
+                    cost_usd = excluded.cost_usd,
+                    num_turns = excluded.num_turns,
+                    triaged_at = excluded.triaged_at
+                """,
+                (
+                    int(pr_number),
+                    sha,
+                    verdict,
+                    json.dumps(hard_flags, ensure_ascii=False),
+                    float(cost_usd),
+                    int(num_turns),
+                    now,
+                ),
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
 
     def count_recent_failures(self, issue_number: int, window_hours: int) -> int:
         since = int(time.time()) - window_hours * 3600

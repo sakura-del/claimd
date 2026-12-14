@@ -60,6 +60,17 @@ class Config:
     maintainers: list[str] = field(default_factory=list)
     pr_language: str = "auto"
 
+    triage_enabled: bool = False
+    triage_scope: str = "all"
+    triage_model: str = ""
+    triage_max_turns: int = 12
+    triage_max_diff_chars: int = 40000
+    triage_require_ci_green: bool = True
+    triage_max_cost_per_pr_usd: float = 0.50
+    triage_notify_on: list[str] = field(
+        default_factory=lambda: ["merge-ready", "needs-decision"]
+    )
+
     poll_interval_sec: int = 60
     max_concurrent_workers: int = 2
     lease_duration_sec: int = 5400
@@ -104,6 +115,9 @@ class Config:
         self.repo_root = Path(self.repo_root).expanduser().resolve()
         lang = str(self.pr_language or "auto").strip().lower()
         self.pr_language = lang if lang in {"auto", "en", "zh"} else "auto"
+        scope = str(self.triage_scope or "all").strip().lower()
+        self.triage_scope = scope if scope in {"all", "internal", "external"} else "all"
+        self.triage_notify_on = [str(item).strip().lower() for item in self.triage_notify_on]
         self.runtime_dir = Path(self.runtime_dir or self.repo_root / ".claimd").expanduser().resolve()
         self.worktree_root = Path(
             self.worktree_root or self.repo_root.parent / "claimd-worktrees"
@@ -141,6 +155,14 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_AUTO_ASSIGN_BOT": ("auto_assign_bot", "bool"),
     "CLAIMD_MAINTAINERS": ("maintainers", "list"),
     "CLAIMD_PR_LANGUAGE": ("pr_language", "str"),
+    "CLAIMD_TRIAGE_ENABLED": ("triage_enabled", "bool"),
+    "CLAIMD_TRIAGE_SCOPE": ("triage_scope", "str"),
+    "CLAIMD_TRIAGE_MODEL": ("triage_model", "str"),
+    "CLAIMD_TRIAGE_MAX_TURNS": ("triage_max_turns", "int"),
+    "CLAIMD_TRIAGE_MAX_DIFF_CHARS": ("triage_max_diff_chars", "int"),
+    "CLAIMD_TRIAGE_REQUIRE_CI_GREEN": ("triage_require_ci_green", "bool"),
+    "CLAIMD_TRIAGE_MAX_COST_PER_PR_USD": ("triage_max_cost_per_pr_usd", "float"),
+    "CLAIMD_TRIAGE_NOTIFY_ON": ("triage_notify_on", "list"),
     "CLAIMD_CI_LOOKBACK_HOURS": ("ci_lookback_hours", "int"),
     "CLAIMD_MAX_COST_PER_ISSUE_USD": ("max_cost_per_issue_usd", "float"),
     "CLAIMD_MAX_DAILY_COST_USD": ("max_daily_cost_usd", "float"),
@@ -221,6 +243,13 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "mcp_config": "claude_mcp_config",
             "invoke_retries": "claude_invoke_retries",
             "retry_backoff_sec": "claude_retry_backoff_sec",
+        },
+        "triage": {
+            "enabled": "triage_enabled", "scope": "triage_scope", "model": "triage_model",
+            "max_turns": "triage_max_turns", "max_diff_chars": "triage_max_diff_chars",
+            "require_ci_green": "triage_require_ci_green",
+            "max_cost_per_pr_usd": "triage_max_cost_per_pr_usd",
+            "notify_on": "triage_notify_on",
         },
         "gates": {
             "max_changed_files": "max_changed_files", "protected_paths": "protected_paths",

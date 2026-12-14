@@ -15,9 +15,10 @@ from pathlib import Path
 from . import __version__
 from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive
-from .gh_client import ensure_labels, get_authenticated_login
+from .gh_client import ensure_labels, get_authenticated_login, list_open_prs
 from .multi import MultiRepoDaemon, MultiRepoError, load_multi_config
 from .templates import write_github_templates
+from .triage import run_pr_triage
 
 
 CONFIG_TEMPLATE = '''# claimd v0.2.0 — safe defaults; all values can use CLAIMD_* environment overrides.
@@ -56,6 +57,16 @@ mcp_config = ""
 
 [runner]
 provider = "claude"  # Extension point: codex / opencode / custom.
+
+[triage]
+enabled = false  # Native read-only PR pre-review (independent session, never reuses worker).
+scope = "all"  # "external" | "internal" | "all"
+model = ""  # Empty = [claude].model; set a different model for cross-review.
+max_turns = 12
+max_diff_chars = 40000
+require_ci_green = true
+max_cost_per_pr_usd = 0.50
+notify_on = ["merge-ready", "needs-decision"]
 
 [gates]
 max_changed_files = 8
@@ -560,6 +571,54 @@ WantedBy=default.target
     return 0
 
 
+def command_triage(args: argparse.Namespace) -> int:
+    """对指定 PR 立即执行一次只读预审（不依赖 daemon 轮询）。"""
+    cfg = load_config(args.repo)
+    cfg.ensure_dirs()
+    store = TaskStore(cfg.db_path)
+    try:
+        prs = list_open_prs(cfg.repo_root)
+        pr = next(
+            (item for item in prs if int(item.get("number") or 0) == args.pr_number),
+            None,
+        )
+        if pr is None:
+            print(
+                f"[FAIL] PR #{args.pr_number} not found among open pull requests",
+                file=sys.stderr,
+            )
+            return 1
+        if not cfg.triage_enabled and not args.force:
+            print(
+                "[FAIL] [triage].enabled is false; pass --force for a one-off review",
+                file=sys.stderr,
+            )
+            return 2
+        prior = store.get_pr_triage(args.pr_number)
+        if prior and prior.get("last_triaged_sha") == pr.get("head_sha") and not args.force:
+            print(
+                f"[SKIP] PR #{args.pr_number} already triaged at "
+                f"{(pr.get('head_sha') or '')[:8]} (use --force)"
+            )
+            return 0
+        result = run_pr_triage(cfg, store, pr, dry_run=args.dry_run)
+        if result.get("dry_run"):
+            print(
+                f"[DRY-RUN] PR #{args.pr_number}: prompt={result['prompt_chars']} chars, "
+                f"hard_flags={result.get('hard_flags') or 'none'}"
+            )
+            return 0
+        print(
+            f"PR #{result['pr_number']} -> {result['verdict']} "
+            f"(label={result.get('label') or '-'}, "
+            f"cost=${float(result.get('cost_usd') or 0.0):.4f}, "
+            f"turns={int(result.get('num_turns') or 0)})"
+        )
+        return 0
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="claimd", description="Deterministic, human-safe GitHub Issue-to-PR daemon")
     parser.add_argument("--version", action="version", version=f"claimd {__version__}")
@@ -593,6 +652,12 @@ def build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install-systemd", help="install a per-repository user service")
     install.add_argument("--name", help="service slug (default: repository directory name)")
     install.set_defaults(handler=command_install_systemd)
+
+    triage = sub.add_parser("triage", help="run one-off read-only PR pre-review")
+    triage.add_argument("pr_number", type=int)
+    triage.add_argument("--force", action="store_true", help="re-triage even if this head SHA was reviewed")
+    triage.add_argument("--dry-run", action="store_true", help="print the plan without calling the model")
+    triage.set_defaults(handler=command_triage)
     return parser
 
 
