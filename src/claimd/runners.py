@@ -322,53 +322,91 @@ class CodexRunner(_SubprocessRunner):
         return RunnerResult(session_id, summary, cost, turns, self.provider)
 
 
-class GeminiRunner(_SubprocessRunner):
-    provider = "gemini"
+class AntigravityRunner(_SubprocessRunner):
+    """Google Antigravity CLI (``agy``).
+
+    ``--output-format stream-json`` emits NDJSON: one ``init`` event, zero or
+    more ``step_update`` events (each ``agent_response`` may carry a partial
+    ``text_delta``), and one terminal ``result`` event whose ``response`` is
+    the authoritative turn text.
+    """
+
+    provider = "antigravity"
 
     def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
-        cmd = ["gemini", "-p", prompt, "--output-format", "stream-json"]
+        cmd = ["agy", "-p", prompt, "--output-format", "stream-json"]
         if self.model:
             cmd.extend(["--model", self.model])
-        # Read-only planning/triage leaves the approval mode untouched so the CLI
-        # cannot auto-apply edits; repair mode opts into automatic edit approval.
-        if not self.read_only:
-            cmd.extend(["--approval-mode", "auto_edit"])
+        if self.read_only:
+            # Planning/triage must not touch the worktree.
+            cmd.extend(["--mode", "plan"])
+        else:
+            # Headless repair runs cannot answer permission prompts.
+            cmd.append("--dangerously-skip-permissions")
         cmd.extend(getattr(self.cfg, "runner_extra_args", []))
         if resume_session:
-            cmd.extend(["--resume", resume_session])
+            cmd.extend(["--conversation", resume_session])
         return cmd
 
     def _parse_output(self, stdout: str) -> RunnerResult:
         events = _json_events(stdout)
         if not events:
-            raise RuntimeError(f"gemini returned no JSON events: {stdout[-1000:]!r}")
+            raise RuntimeError(f"agy returned no JSON events: {stdout[-1000:]!r}")
         session_id: str | None = None
-        summary = ""
-        turns = 0
-        cost = 0.0
+        deltas: list[str] = []
+        result: dict[str, object] | None = None
         for event in events:
-            kind = str(event.get("type") or "")
+            kind = str(event.get("event") or "")
             if kind == "init":
-                session_id = str(event.get("session_id") or "") or session_id
-            elif kind in ("message", "response"):
-                role = str(event.get("role") or "assistant")
-                if role == "assistant" and event.get("content"):
-                    summary = str(event.get("content") or "").strip()
-                elif kind == "response" and event.get("text"):
-                    summary = str(event.get("text") or "").strip()
+                init = event.get("init")
+                if isinstance(init, dict) and init.get("conversation_id"):
+                    session_id = str(init["conversation_id"]) or session_id
+            elif kind == "step_update":
+                step = event.get("step_update")
+                if (
+                    isinstance(step, dict)
+                    and step.get("step_type") == "agent_response"
+                    and isinstance(step.get("text_delta"), str)
+                    and step["text_delta"]
+                ):
+                    deltas.append(str(step["text_delta"]))
             elif kind == "result":
-                session_id = str(event.get("session_id") or "") or session_id
-                stats = event.get("stats")
-                if isinstance(stats, dict):
-                    cost = _cost_from_usage(stats)
-                    turns = _as_int(stats.get("num_turns") or stats.get("turns"))
+                payload = event.get("result")
+                if isinstance(payload, dict):
+                    result = payload
+        if result is None:
+            raise RuntimeError(f"agy returned no result event: {stdout[-1000:]!r}")
+        status = str(result.get("status") or "").upper()
+        if status and status != "SUCCESS":
+            detail = result.get("error") or result.get("response") or status
+            raise RuntimeError(f"agy run ended with status {status}: {detail}")
+        if result.get("conversation_id"):
+            session_id = str(result["conversation_id"]) or session_id
+        summary = str(result.get("response") or "").strip()
         if not summary:
-            raise RuntimeError(f"gemini returned no assistant message: {stdout[-1000:]!r}")
-        return RunnerResult(session_id, summary, cost, turns, self.provider)
+            summary = "".join(deltas).strip()
+        if not summary:
+            raise RuntimeError(f"agy returned an empty response: {stdout[-1000:]!r}")
+        return RunnerResult(
+            session_id,
+            summary,
+            _cost_from_usage(result.get("usage")),
+            _as_int(result.get("num_turns")),
+            self.provider,
+        )
 
 
 RUNNER_REGISTRY: dict[str, Type[AgentRunner]] = {}
-RUNNER_BINARIES = {"claude": "claude", "codex": "codex", "gemini": "gemini"}
+RUNNER_BINARIES = {"claude": "claude", "codex": "codex", "antigravity": "agy"}
+# The former `gemini` provider was retired: Google shut down the personal
+# Gemini Code Assist OAuth flow that `gemini -p` depended on. Old configs keep
+# working by resolving the deprecated name to the Antigravity adapter.
+PROVIDER_ALIASES = {"gemini": "antigravity"}
+
+
+def normalize_provider(provider: str) -> str:
+    normalized = str(provider or "").strip().lower()
+    return PROVIDER_ALIASES.get(normalized, normalized)
 
 
 def register_runner(name: str, cls: Type[AgentRunner]) -> None:
@@ -378,7 +416,7 @@ def register_runner(name: str, cls: Type[AgentRunner]) -> None:
 
 def runner_binary(provider: str) -> str:
     """CLI executable name for ``claimd doctor`` and error messages."""
-    normalized = str(provider or "").strip().lower()
+    normalized = normalize_provider(provider)
     return RUNNER_BINARIES.get(normalized, normalized)
 
 
@@ -388,7 +426,7 @@ def available_providers() -> tuple[str, ...]:
 
 register_runner("claude", ClaudeRunner)
 register_runner("codex", CodexRunner)
-register_runner("gemini", GeminiRunner)
+register_runner("antigravity", AntigravityRunner)
 
 
 def create_runner(
@@ -398,7 +436,7 @@ def create_runner(
     max_turns_override: int | None = None,
     provider_override: str = "",
 ) -> AgentRunner:
-    provider = (provider_override or cfg.runner_provider or "claude").strip().lower()
+    provider = normalize_provider(provider_override or cfg.runner_provider or "claude")
     cls = RUNNER_REGISTRY.get(provider)
     if cls is None:
         raise ValueError(

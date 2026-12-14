@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS issue_tasks (
     epoch               INTEGER NOT NULL DEFAULT 1,
     worker_pgid         INTEGER,                -- 独立进程组 ID，用于强杀整棵子进程树
     session_id          TEXT,                   -- 编码代理原生 session_id
-    session_provider    TEXT,                   -- 写入 session_id 的后端（claude/codex/gemini/...）
+    session_provider    TEXT,                   -- 写入 session_id 的后端（claude/codex/antigravity/...）
     worktree_path       TEXT NOT NULL,
     branch_name         TEXT NOT NULL,
     pr_number           INTEGER,

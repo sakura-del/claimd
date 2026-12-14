@@ -57,7 +57,7 @@ strict_mcp = true
 mcp_config = ""
 
 [runner]
-provider = "claude"  # "claude" | "codex" | "gemini".
+provider = "claude"  # "claude" | "codex" | "antigravity" (legacy alias: gemini).
 model = ""  # Empty = [claude].model; per-backend model override.
 timeout_sec = 0  # 0 = [claude].timeout_sec.
 max_turns = 0  # 0 = [claude].max_turns.

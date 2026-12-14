@@ -83,7 +83,7 @@ From a source checkout:
 python -m pip install -e .
 ```
 
-Host prerequisites are Python 3.11+, `git`, an authenticated GitHub CLI (`gh auth login`), and one coding-agent CLI on PATH: `claude` (default), `codex`, or `gemini`. No Python runtime package is downloaded by `claimd` itself.
+Host prerequisites are Python 3.11+, `git`, an authenticated GitHub CLI (`gh auth login`), and one coding-agent CLI on PATH: `claude` (default), `codex`, or `agy` (Google Antigravity CLI; the retired `gemini` provider name resolves to it). No Python runtime package is downloaded by `claimd` itself.
 
 ### Initialize a repository
 
@@ -230,7 +230,7 @@ To resume a suspended issue, reply with the decision, add the required `allow:*`
 
 ## Runner adapters
 
-[`src/claimd/runners.py`](./src/claimd/runners.py) ships a standard-library registry with three built-in backends — Claude Code (`claude`, default), OpenAI Codex CLI (`codex`), and Google Gemini CLI (`gemini`) — behind one interface:
+[`src/claimd/runners.py`](./src/claimd/runners.py) ships a standard-library registry with three built-in backends — Claude Code (`claude`, default), OpenAI Codex CLI (`codex`), and Google Antigravity CLI (`agy`; the legacy `gemini` provider name resolves to it) — behind one interface:
 
 ```python
 invoke(worktree, prompt, resume_session, env) -> RunnerResult(
@@ -238,7 +238,7 @@ invoke(worktree, prompt, resume_session, env) -> RunnerResult(
 )
 ```
 
-Select the backend with `[runner].provider`; `model`, `timeout_sec`, `max_turns`, and `extra_args` override the legacy `[claude]` values (empty / `0` falls back). Read-only passes (`mode:plan` and `[triage]`) use each CLI's own read-only mode: Claude gets `READ_ONLY_TOOLS` only, Codex runs `--sandbox read-only`, Gemini gets no auto-edit approval. Worker sessions get write access (`workspace-write` / `auto_edit`).
+Select the backend with `[runner].provider`; `model`, `timeout_sec`, `max_turns`, and `extra_args` override the legacy `[claude]` values (empty / `0` falls back). Read-only passes (`mode:plan` and `[triage]`) use each CLI's own read-only mode: Claude gets `READ_ONLY_TOOLS` only, Codex runs `--sandbox read-only`, Antigravity runs `--mode plan`. Worker sessions get write access (`workspace-write` / `--dangerously-skip-permissions`).
 
 Sessions are scoped per backend: `issue_tasks` persists `(session_provider, session_id)`, and on a backend switch claimd never forwards the old CLI's session id — it drops native resume once and continues from `.claimd-handoff.md`. This prevents silent cross-CLI session confusion. Additional adapters can call `register_runner(name, cls)`; `create_runner(..., provider_override=...)` also lets `[triage].provider` cross-review with a different backend than the worker.
 
