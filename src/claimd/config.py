@@ -78,6 +78,9 @@ class Config:
     grace_duration_sec: int = 1800
     pr_debounce_sec: int = 240
     log_retention_days: int = 14
+    log_file: Path | None = None
+    log_max_bytes: int = 10 * 1024 * 1024
+    log_backup_count: int = 5
     ci_lookback_hours: int = 72
     max_cost_per_issue_usd: float = 0.0
     max_daily_cost_usd: float = 0.0
@@ -133,6 +136,16 @@ class Config:
         ).expanduser().resolve()
         self.logs_dir = Path(self.logs_dir or self.runtime_dir / "logs").expanduser().resolve()
         self.db_path = Path(self.db_path or self.runtime_dir / "state.db").expanduser().resolve()
+        raw_log_file = str(self.log_file).strip() if self.log_file is not None else ""
+        if raw_log_file:
+            resolved_log = Path(raw_log_file).expanduser()
+            if not resolved_log.is_absolute():
+                resolved_log = self.repo_root / resolved_log
+            self.log_file = resolved_log.resolve()
+        else:
+            self.log_file = None
+        self.log_max_bytes = max(0, int(self.log_max_bytes))
+        self.log_backup_count = max(0, int(self.log_backup_count))
 
     @property
     def base_ref(self) -> str:
@@ -202,6 +215,9 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_GRACE_DURATION_SEC": ("grace_duration_sec", "int"),
     "CLAIMD_PR_DEBOUNCE_SEC": ("pr_debounce_sec", "int"),
     "CLAIMD_LOG_RETENTION_DAYS": ("log_retention_days", "int"),
+    "CLAIMD_LOG_FILE": ("log_file", "path"),
+    "CLAIMD_LOG_MAX_BYTES": ("log_max_bytes", "int"),
+    "CLAIMD_LOG_BACKUP_COUNT": ("log_backup_count", "int"),
     "CLAIMD_CLAUDE_TIMEOUT": ("claude_timeout_sec", "int"),
     "CLAIMD_CLAUDE_MAX_TURNS": ("claude_max_turns", "int"),
     "CLAIMD_CLAUDE_MODEL": ("claude_model", "str"),
@@ -264,6 +280,9 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "poll_interval_sec": "poll_interval_sec", "max_workers": "max_concurrent_workers",
             "lease_duration_sec": "lease_duration_sec", "grace_duration_sec": "grace_duration_sec",
             "pr_debounce_sec": "pr_debounce_sec", "log_retention_days": "log_retention_days",
+            "log_file": "log_file",
+            "log_max_bytes": "log_max_bytes",
+            "log_backup_count": "log_backup_count",
             "ci_lookback_hours": "ci_lookback_hours",
             "max_cost_per_issue_usd": "max_cost_per_issue_usd",
             "max_daily_cost_usd": "max_daily_cost_usd",
