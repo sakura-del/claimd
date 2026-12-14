@@ -68,9 +68,17 @@ TRANSIENT_FAILURE_MARKERS = (
 
 
 class ClaudeRunner:
-    def __init__(self, cfg: Config, read_only: bool = False):
+    def __init__(
+        self,
+        cfg: Config,
+        read_only: bool = False,
+        model_override: str = "",
+        max_turns_override: int | None = None,
+    ):
         self.cfg = cfg
         self.read_only = read_only
+        self.model_override = (model_override or "").strip()
+        self.max_turns_override = max_turns_override
 
     def invoke(
         self,
@@ -134,9 +142,15 @@ class ClaudeRunner:
 
     def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
         cfg = self.cfg
+        model = self.model_override or cfg.claude_model
+        max_turns = (
+            self.max_turns_override
+            if self.max_turns_override is not None
+            else cfg.claude_max_turns
+        )
         cmd = [
             "claude", "-p", prompt, "--output-format", "json",
-            "--max-turns", str(cfg.claude_max_turns),
+            "--max-turns", str(max_turns),
         ]
         if cfg.claude_strict_mcp:
             cmd.append("--strict-mcp-config")
@@ -150,16 +164,26 @@ class ClaudeRunner:
             for gate_command in (cfg.test_cmd, cfg.docs_cmd, cfg.custom_script):
                 if gate_command.strip():
                     cmd.extend(["--allowedTools", f"Bash({gate_command.strip()}:*)"])
-        if cfg.claude_model:
-            cmd.extend(["--model", cfg.claude_model])
+        if model:
+            cmd.extend(["--model", model])
         if resume_session:
             cmd.extend(["--resume", resume_session])
         return cmd
 
 
-def create_runner(cfg: Config, read_only: bool = False) -> AgentRunner:
+def create_runner(
+    cfg: Config,
+    read_only: bool = False,
+    model_override: str = "",
+    max_turns_override: int | None = None,
+) -> AgentRunner:
     if cfg.runner_provider == "claude":
-        return ClaudeRunner(cfg, read_only=read_only)
+        return ClaudeRunner(
+            cfg,
+            read_only=read_only,
+            model_override=model_override,
+            max_turns_override=max_turns_override,
+        )
     raise ValueError(
         f"Unsupported runner provider {cfg.runner_provider!r}; "
         "claimd ships Claude Code, with codex/opencode/custom reserved for adapters"

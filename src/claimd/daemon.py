@@ -27,6 +27,7 @@ from .gh_client import (
     inspect_pr_status,
     latest_non_bot_comment_ts,
     list_claim_ready_issues,
+    list_open_prs,
     list_latest_base_runs,
     parse_iso_ts,
     post_fsm_comment,
@@ -34,6 +35,7 @@ from .gh_client import (
     run_gh,
     set_issue_status_label,
 )
+from .triage import is_internal_pr, run_pr_triage
 from .worker import build_headless_env, cleanup_worktree, run_cmd
 
 logging.basicConfig(
@@ -638,6 +640,77 @@ def scan_open_prs(
 
 
 # ---------------------------------------------------------------------------
+# 5. 只读 PR 预审（Native PR Triage / Pre-Review）
+# ---------------------------------------------------------------------------
+def scan_pr_triage(
+    cfg: Config,
+    store: TaskStore,
+    dry_run: bool = False,
+    budget: "WorkerBudget | None" = None,
+) -> None:
+    """在人类终审前做独立只读预审；默认关闭，绝不同源复评审。"""
+    if not cfg.triage_enabled:
+        return
+    if budget is not None and budget.paused:
+        log.info("Worker budget paused; skip PR triage this tick")
+        return
+    if cfg.max_daily_cost_usd > 0:
+        spent = store.sum_daily_cost(int(time.time()) - 86400)
+        if spent >= cfg.max_daily_cost_usd:
+            log.warning(
+                "Daily cost budget reached ($%.2f/$%.2f); skip PR triage",
+                spent,
+                cfg.max_daily_cost_usd,
+            )
+            return
+
+    for pr in list_open_prs(cfg.repo_root):
+        pr_number = int(pr.get("number") or 0)
+        head_sha = str(pr.get("head_sha") or "")
+        if not pr_number:
+            continue
+        if pr.get("draft"):
+            continue
+        labels = [str(lb) for lb in pr.get("labels") or []]
+        if "triage:skip" in labels:
+            continue
+        internal = is_internal_pr(cfg, pr)
+        if cfg.triage_scope == "internal" and not internal:
+            continue
+        if cfg.triage_scope == "external" and internal:
+            continue
+        prior = store.get_pr_triage(pr_number)
+        if prior and prior.get("last_triaged_sha") == head_sha:
+            continue
+        if cfg.triage_require_ci_green:
+            status = inspect_pr_status(
+                cfg.repo_root, pr_number, cfg.review_bots, cfg.trusted_users
+            )
+            if status.get("checks_pending") or status.get("failed_checks"):
+                continue
+        if dry_run:
+            log.info(
+                "[DryRun] Would triage PR #%d (%s) sha=%s",
+                pr_number,
+                pr.get("title"),
+                head_sha[:8],
+            )
+            continue
+        try:
+            result = run_pr_triage(cfg, store, pr)
+        except Exception as exc:  # 单个 PR 失败不阻断整轮 tick
+            log.warning("PR #%d triage failed: %s", pr_number, exc)
+            continue
+        log.info(
+            "PR #%d triaged: %s (cost=$%.4f, turns=%d)",
+            pr_number,
+            result.get("verdict"),
+            float(result.get("cost_usd") or 0.0),
+            int(result.get("num_turns") or 0),
+        )
+
+
+# ---------------------------------------------------------------------------
 # 5. Open 待办池扫描与原子认领
 # ---------------------------------------------------------------------------
 def scan_claimable_issues(
@@ -741,6 +814,7 @@ def run_tick(
     scan_active_leases(cfg, store, dry_run=dry_run, budget=budget)
     scan_needs_decision(cfg, store, dry_run=dry_run, budget=budget)
     scan_open_prs(cfg, store, dry_run=dry_run, budget=budget)
+    scan_pr_triage(cfg, store, dry_run=dry_run, budget=budget)
     scan_claimable_issues(cfg, store, dry_run=dry_run, budget=budget)
 
     now = time.time()

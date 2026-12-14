@@ -43,9 +43,28 @@ REQUIRED_LABELS = {
     "allow:ci": "C2E0C6",
     "allow:nix": "C2E0C6",
     "allow:secrets": "C2E0C6",
+    "triage:merge-ready": "0E8A16",
+    "triage:needs-fixes": "FBCA04",
+    "triage:low-value": "6E7781",
+    "triage:needs-decision": "D93F0B",
+    "triage:skip": "EDEDED",
 }
 
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+# PR 预审状态标签互斥；triage:skip 由人工添加，重审时永远不动它。
+TRIAGE_STATUS_LABELS = (
+    "triage:merge-ready",
+    "triage:needs-fixes",
+    "triage:low-value",
+    "triage:needs-decision",
+)
+TRIAGE_VERDICT_LABELS = {
+    "MERGE_READY": "triage:merge-ready",
+    "NEEDS_FIXES": "triage:needs-fixes",
+    "LOW_VALUE": "triage:low-value",
+    "NEEDS_DECISION": "triage:needs-decision",
+}
 
 
 def run_gh(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -301,6 +320,148 @@ def list_claim_ready_issues(repo_root: Path) -> list[dict[str, Any]]:
     ]
     items.sort(key=lambda x: x["number"])
     return items
+
+
+def _pr_summary_from_rest(item: dict[str, Any]) -> dict[str, Any]:
+    head = item.get("head") or {}
+    base = item.get("base") or {}
+    user = item.get("user") or {}
+    return {
+        "number": int(item.get("number") or 0),
+        "title": item.get("title") or "",
+        "head_ref": head.get("ref") or "",
+        "head_sha": head.get("sha") or "",
+        "base_ref": base.get("ref") or "",
+        "draft": bool(item.get("draft")),
+        "author": user.get("login") or "",
+        "labels": [lb.get("name", "") for lb in item.get("labels") or []],
+        "url": item.get("html_url") or "",
+        "updated_at": item.get("updated_at"),
+        "created_at": item.get("created_at"),
+    }
+
+
+def _pr_summary_from_gh(item: dict[str, Any]) -> dict[str, Any]:
+    author = item.get("author") or {}
+    return {
+        "number": int(item.get("number") or 0),
+        "title": item.get("title") or "",
+        "head_ref": item.get("headRefName") or "",
+        "head_sha": item.get("headRefOid") or "",
+        "base_ref": item.get("baseRefName") or "",
+        "draft": bool(item.get("isDraft")),
+        "author": author.get("login") or "",
+        "labels": [lb.get("name", "") for lb in item.get("labels") or []],
+        "url": item.get("url") or "",
+        "updated_at": item.get("updatedAt"),
+        "created_at": item.get("createdAt"),
+    }
+
+
+def list_open_prs(repo_root: Path, per_page: int = 50) -> list[dict[str, Any]]:
+    """列出 OPEN PR（含 Draft）。优先 REST + ETag，304 复用缓存。"""
+    slug = _repo_slug(repo_root)
+    if slug is not None:
+        data = _rest_get(
+            repo_root,
+            f"/repos/{slug[0]}/{slug[1]}/pulls?state=open&per_page={per_page}",
+        )
+        if isinstance(data, list):
+            return [
+                _pr_summary_from_rest(it) for it in data if isinstance(it, dict)
+            ]
+    res = run_gh(
+        [
+            "pr", "list", "--state", "open", "--limit", str(per_page),
+            "--json",
+            "number,title,isDraft,headRefName,headRefOid,baseRefName,author,labels,url,updatedAt,createdAt",
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        raw = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+    return [_pr_summary_from_gh(it) for it in raw if isinstance(it, dict)]
+
+
+def get_pr_files(repo_root: Path, pr_number: int) -> list[dict[str, Any]]:
+    """读取 PR 改动文件清单；用于确定性硬门禁预检（不 checkout、不执行代码）。"""
+    slug = _repo_slug(repo_root)
+    if slug is not None:
+        data = _rest_get(
+            repo_root,
+            f"/repos/{slug[0]}/{slug[1]}/pulls/{int(pr_number)}/files?per_page=100",
+        )
+        if isinstance(data, list):
+            return [
+                {
+                    "filename": it.get("filename") or "",
+                    "status": it.get("status") or "",
+                    "additions": int(it.get("additions") or 0),
+                    "deletions": int(it.get("deletions") or 0),
+                    "changes": int(it.get("changes") or 0),
+                }
+                for it in data
+                if isinstance(it, dict)
+            ]
+    res = run_gh(
+        ["pr", "view", str(int(pr_number)), "--json", "files"],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        raw = json.loads(res.stdout).get("files") or []
+    except json.JSONDecodeError:
+        return []
+    return [
+        {
+            "filename": it.get("path") or it.get("filename") or "",
+            "status": "",
+            "additions": int(it.get("additions") or 0),
+            "deletions": int(it.get("deletions") or 0),
+            "changes": int(it.get("additions") or 0) + int(it.get("deletions") or 0),
+        }
+        for it in raw
+        if isinstance(it, dict)
+    ]
+
+
+def get_pr_diff(repo_root: Path, pr_number: int) -> str:
+    """读取 PR unified diff 文本；调用方负责按 max_diff_chars 截断。"""
+    res = run_gh(["pr", "diff", str(int(pr_number))], cwd=repo_root, check=False)
+    return (res.stdout or "") if res.returncode == 0 else ""
+
+
+def post_pr_comment(repo_root: Path, pr_number: int, body: str) -> None:
+    run_gh(["pr", "comment", str(int(pr_number)), "--body", body], cwd=repo_root, check=False)
+
+
+def set_pr_triage_label(
+    repo_root: Path,
+    pr_number: int,
+    verdict: str,
+    current_labels: list[str],
+) -> None:
+    """互斥地设置 triage 状态标签；保留人工的 triage:skip。"""
+    target = TRIAGE_VERDICT_LABELS.get(verdict)
+    if not target:
+        return
+    to_remove = [
+        lb for lb in current_labels if lb in TRIAGE_STATUS_LABELS and lb != target
+    ]
+    cmd = ["pr", "edit", str(int(pr_number))]
+    for lb in to_remove:
+        cmd.extend(["--remove-label", lb])
+    if target not in current_labels:
+        cmd.extend(["--add-label", target])
+    if len(cmd) > 3:
+        run_gh(cmd, cwd=repo_root, check=False)
 
 
 # `gh` 对已删除/已转移的 Issue 的稳定报错特征（GraphQL 404）。
