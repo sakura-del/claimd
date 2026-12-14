@@ -30,6 +30,7 @@ A coding agent should not burn tokens while idle, overwrite a developer's commit
 - **Human-safe by construction:** assignees yield the worktree; remote human commits are rebased before resume; unexpected SHAs are never overwritten.
 - **Physical no-auto-merge boundary:** workers do not receive merge tooling. Green CI produces a human-review notification, not a merge.
 - **Release-Please native history:** one root-cause `fix:` commit per branch; automated follow-ups use `chore(claimd): ...`.
+- **Read-only PR pre-review:** an independent, static-only triage session runs before the human review and labels PRs `triage:merge-ready` / `needs-fixes` / `low-value` / `needs-decision`; deterministic hard gates cap the verdict before the model runs.
 - **Small-server friendly:** standard-library Python, local SQLite, per-repository `systemd --user` services, and bounded worker slots.
 
 ## Architecture & state machine
