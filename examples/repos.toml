@@ -1,0 +1,10 @@
+# Copy to ~/.config/claimd/repos.toml and adjust the paths.
+# One `claimd daemon --multi` process supervises every repository below.
+max_total_workers = 4   # global cap; must be >= 1
+poll_interval_sec = 60
+
+[[repos]]
+path = "/home/ylin/dev/repo-a"
+
+[[repos]]
+path = "/home/ylin/dev/repo-b"
