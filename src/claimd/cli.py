@@ -181,7 +181,7 @@ def _check(results: list[tuple[str, str, str]], level: str, name: str, detail: s
     print(f"[{level}] {name}: {detail}")
 
 
-_BROAD_CLASSIC_SCOPES = {"repo", "admin:org", "delete_repo", "write:org", "admin:public_key"}
+_BROAD_CLASSIC_SCOPES = {"repo", "workflow", "admin:org", "delete_repo", "write:org", "admin:public_key"}
 
 
 def _broad_classic_scopes(auth_output: str) -> list[str]:

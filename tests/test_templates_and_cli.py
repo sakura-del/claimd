@@ -226,7 +226,7 @@ class DoctorBotIdentityTests(unittest.TestCase):
             fake_run = MagicMock(
                 return_value=MagicMock(
                     returncode=0,
-                    stdout="Logged in\n  - Token scopes: 'repo', 'read:org'\n",
+                    stdout="Logged in\n  - Token scopes: 'repo', 'workflow', 'read:org'\n",
                     stderr="",
                 )
             )
@@ -237,6 +237,7 @@ class DoctorBotIdentityTests(unittest.TestCase):
                 _, output = _run_stdout(cli.command_doctor, argparse.Namespace(repo=str(repo)))
             self.assertIn("[WARN] gh token scopes", output)
             self.assertIn("repo", output)
+            self.assertIn("workflow", output)
 
     def test_doctor_no_scope_warning_for_fine_grained_pat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
