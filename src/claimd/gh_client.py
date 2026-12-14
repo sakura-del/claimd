@@ -1,8 +1,12 @@
 from __future__ import annotations
 import hashlib
 import json
+import os
 import re
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,6 +57,112 @@ def run_gh(args: list[str], cwd: Path, check: bool = True) -> subprocess.Complet
         capture_output=True,
         check=check,
     )
+
+
+# ---------------------------------------------------------------------------
+# Read-only REST polling with stdlib ETag conditional requests.
+#
+# Every daemon tick polls the same issue/CI lists. Doing that through `gh`
+# subprocesses burns REST quota (5,000 req/h) and forks a process each time.
+# `If-None-Match` + 304 responses do not count against GitHub's rate limit, so
+# read-only polls go through urllib.request with an in-memory ETag cache.
+# Writes (comments, labels, PRs) stay on the `gh` CLI, and any REST failure
+# falls back to the original `gh` path.
+# ---------------------------------------------------------------------------
+
+_HTTP_CACHE: dict[str, tuple[str, Any]] = {}
+_HTTP_TOKEN: dict[str, str] = {}
+_REPO_SLUGS: dict[str, tuple[str, str]] = {}
+
+
+def reset_http_cache() -> None:
+    """测试与长期进程用：清空 ETag / token / 仓库名缓存。"""
+    _HTTP_CACHE.clear()
+    _HTTP_TOKEN.clear()
+    _REPO_SLUGS.clear()
+
+
+def _gh_token(repo_root: Path) -> str:
+    if "token" not in _HTTP_TOKEN:
+        token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        if not token:
+            res = run_gh(["auth", "token"], cwd=repo_root, check=False)
+            token = (res.stdout or "").strip() if res.returncode == 0 else ""
+        _HTTP_TOKEN["token"] = token
+    return _HTTP_TOKEN["token"]
+
+
+def _repo_slug(repo_root: Path) -> tuple[str, str] | None:
+    key = str(repo_root)
+    if key not in _REPO_SLUGS:
+        try:
+            _REPO_SLUGS[key] = get_repo_owner_name(repo_root)
+        except Exception:
+            return None
+    return _REPO_SLUGS[key]
+
+
+def _rest_get(repo_root: Path, path: str) -> Any | None:
+    """GET a GitHub REST path with If-None-Match; return None when REST is unusable."""
+    token = _gh_token(repo_root)
+    if not token:
+        return None
+    url = f"https://api.github.com{path}"
+    etag, cached = _HTTP_CACHE.get(url, ("", None))
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "claimd",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if getattr(response, "status", 200) == 304:
+                return cached
+            data = json.loads(response.read() or b"null")
+            new_etag = (response.headers.get("ETag") or "").strip()
+            if new_etag:
+                _HTTP_CACHE[url] = (new_etag, data)
+            return data
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return cached
+        return None
+    except Exception:
+        return None
+
+
+def _rest_list_issues(repo_root: Path, label: str, per_page: int = 20) -> list[dict[str, Any]] | None:
+    if not _gh_token(repo_root):
+        return None
+    slug = _repo_slug(repo_root)
+    if slug is None:
+        return None
+    data = _rest_get(
+        repo_root,
+        f"/repos/{slug[0]}/{slug[1]}/issues"
+        f"?state=open&labels={urllib.parse.quote(label)}&per_page={per_page}",
+    )
+    if not isinstance(data, list):
+        return None
+    issues: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict) or "pull_request" in item:
+            continue
+        issues.append(
+            {
+                "number": item.get("number"),
+                "title": item.get("title") or "",
+                "body": item.get("body") or "",
+                "labels": [{"name": lb.get("name", "")} for lb in item.get("labels") or []],
+                "assignees": [{"login": a.get("login", "")} for a in item.get("assignees") or []],
+                "createdAt": item.get("created_at"),
+            }
+        )
+    return issues
 
 
 def ensure_labels(repo_root: Path) -> None:
@@ -166,17 +276,19 @@ def post_fsm_comment(repo_root: Path, issue_number: int, human_text: str, meta: 
 
 
 def list_claim_ready_issues(repo_root: Path) -> list[dict[str, Any]]:
-    res = run_gh(
-        [
-            "issue", "list",
-            "--state", "open",
-            "--label", "status:claim-ready",
-            "--limit", "20",
-            "--json", "number,title,body,labels,assignees,createdAt",
-        ],
-        cwd=repo_root,
-    )
-    items = json.loads(res.stdout or "[]")
+    items = _rest_list_issues(repo_root, "status:claim-ready", per_page=20)
+    if items is None:
+        res = run_gh(
+            [
+                "issue", "list",
+                "--state", "open",
+                "--label", "status:claim-ready",
+                "--limit", "20",
+                "--json", "number,title,body,labels,assignees,createdAt",
+            ],
+            cwd=repo_root,
+        )
+        items = json.loads(res.stdout or "[]")
     # 需求未定型的 Issue（needs_proposal）不参与自动认领；与 status:claim-ready 互斥
     items = [
         it for it in items
@@ -274,6 +386,24 @@ def latest_non_bot_comment_ts(
 
 
 def list_failed_base_runs(repo_root: Path, base_branch: str = "main") -> list[dict[str, Any]]:
+    slug = _repo_slug(repo_root) if _gh_token(repo_root) else None
+    if slug is not None:
+        data = _rest_get(
+            repo_root,
+            f"/repos/{slug[0]}/{slug[1]}/actions/runs"
+            f"?branch={urllib.parse.quote(base_branch)}&status=failure&per_page=5",
+        )
+        if isinstance(data, dict) and isinstance(data.get("workflow_runs"), list):
+            return [
+                {
+                    "databaseId": run.get("id"),
+                    "workflowName": run.get("name") or "",
+                    "headSha": run.get("head_sha") or "",
+                    "url": run.get("html_url") or "",
+                    "createdAt": run.get("created_at") or "",
+                }
+                for run in data["workflow_runs"]
+            ]
     res = run_gh(
         [
             "run", "list",
@@ -329,6 +459,9 @@ def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -
 
 
 def count_open_ci_issues(repo_root: Path) -> int:
+    items = _rest_list_issues(repo_root, "ci-broken", per_page=100)
+    if items is not None:
+        return len(items)
     res = run_gh(
         ["issue", "list", "--state", "open", "--label", "ci-broken", "--json", "number"],
         cwd=repo_root,
