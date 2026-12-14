@@ -72,40 +72,41 @@ def _matches_protected_path(path: str, patterns: list[str]) -> bool:
 
 
 def _custom_script_paths(cfg: Config) -> list[str]:
-    """Repo-relative paths referenced by a repo-local ``custom_script``.
+    """Repo-relative script paths referenced by the configured gate commands.
 
     Gate scripts are part of the trusted computing base: if the agent can edit
     them, it can neuter every check. They therefore get the same ``allow:ci``
-    protection as ``.github/``.
+    protection as ``.github/``. ``custom_script``, ``test_cmd`` and
+    ``docs_cmd`` may each invoke a repo-local script, so all three are scanned.
     """
-    command = cfg.custom_script.strip()
-    if not command:
-        return []
     repo_root = cfg.repo_root.resolve()
     paths: list[str] = []
-    for raw_token in shlex.split(command, posix=False):
-        token = raw_token.strip("\"'").strip()
-        if not token or token.startswith("-") or "$" in token or "%" in token:
-            continue
-        if (
-            "/" not in token
-            and "\\" not in token
-            and not token.endswith((".sh", ".py", ".mjs", ".js"))
-        ):
-            continue  # 裸命令名（bash/python）不是仓库内脚本
-        candidate = Path(token).expanduser()
-        if candidate.is_absolute():
-            try:
-                rel = candidate.resolve().relative_to(repo_root)
-            except (ValueError, OSError):
+    seen: set[str] = set()
+    for command in (cfg.custom_script, cfg.test_cmd, cfg.docs_cmd):
+        for raw_token in shlex.split(command.strip(), posix=False):
+            token = raw_token.strip("\"'").strip()
+            if not token or token.startswith("-") or "$" in token or "%" in token:
                 continue
-        else:
-            rel = Path(posixpath.normpath(token.replace("\\", "/")))
-        rel_str = rel.as_posix()
-        while rel_str.startswith("./"):
-            rel_str = rel_str[2:]
-        if rel_str and rel_str != ".":
-            paths.append(rel_str)
+            if (
+                "/" not in token
+                and "\\" not in token
+                and not token.endswith((".sh", ".py", ".mjs", ".js"))
+            ):
+                continue  # 裸命令名（bash/python）不是仓库内脚本
+            candidate = Path(token).expanduser()
+            if candidate.is_absolute():
+                try:
+                    rel = candidate.resolve().relative_to(repo_root)
+                except (ValueError, OSError):
+                    continue
+            else:
+                rel = Path(posixpath.normpath(token.replace("\\", "/")))
+            rel_str = rel.as_posix()
+            while rel_str.startswith("./"):
+                rel_str = rel_str[2:]
+            if rel_str and rel_str != "." and rel_str not in seen:
+                seen.add(rel_str)
+                paths.append(rel_str)
     return paths
 
 

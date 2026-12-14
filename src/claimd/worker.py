@@ -614,11 +614,22 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 f"${store.sum_issue_cost(issue_num):.2f} > "
                 f"per-issue budget ${cfg.max_cost_per_issue_usd:.2f}"
             )
-            commit_working_tree_if_dirty(
-                wt_path, f"chore(claimd): save checkpoint for #{issue_num}"
-            )
+            if action != "plan":
+                commit_working_tree_if_dirty(
+                    wt_path, f"chore(claimd): save checkpoint for #{issue_num}"
+                )
             write_handoff(wt_path, issue_num, reason, cfg.base_ref)
-            transition_needs_decision(cfg, store, issue_num, epoch, wt_path, branch, reason)
+            # `plan` 阶段是只读的：没有可保存的改动，也不该把空分支推上去。
+            transition_needs_decision(
+                cfg,
+                store,
+                issue_num,
+                epoch,
+                wt_path,
+                branch,
+                reason,
+                skip_push=action == "plan",
+            )
             return
 
         _wlog(f"runner done session_id={session_id or '-'} summary_chars={len(summary)}")

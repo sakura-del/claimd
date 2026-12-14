@@ -315,11 +315,11 @@ class ConfigAndGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             wt = self._branch_with_files(
                 Path(tmp),
-                ["scripts/gate.sh"],
-                contents={"scripts/gate.sh": "exit 0\n"},
+                ["scripts/gate.py"],
+                contents={"scripts/gate.py": "import sys\nsys.exit(0)\n"},
             )
             cfg = load_config(wt, env={})
-            object.__setattr__(cfg, "custom_script", "bash scripts/gate.sh")
+            object.__setattr__(cfg, "custom_script", f"{sys.executable} scripts/gate.py")
             code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
             self.assertEqual(code, 42)
             self.assertIn("allow:ci", message)
@@ -327,11 +327,32 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(code, 0)
             # 绝对路径写法也要识别为仓库内脚本。
             object.__setattr__(
-                cfg, "custom_script", f"bash {wt / 'scripts/gate.sh'}"
+                cfg, "custom_script", f"{sys.executable} {wt / 'scripts/gate.py'}"
             )
             code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
             self.assertEqual(code, 42)
             self.assertIn("allow:ci", message)
+
+    def test_test_cmd_and_docs_cmd_scripts_are_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp),
+                ["scripts/test-gate.py", "scripts/docs-gate.py"],
+                contents={
+                    "scripts/test-gate.py": "import sys\nsys.exit(0)\n",
+                    "scripts/docs-gate.py": "import sys\nsys.exit(0)\n",
+                },
+            )
+            cfg = load_config(wt, env={})
+            object.__setattr__(cfg, "test_cmd", f"{sys.executable} scripts/test-gate.py")
+            object.__setattr__(cfg, "docs_cmd", f"{sys.executable} scripts/docs-gate.py")
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn("allow:ci", message)
+            self.assertIn("scripts/test-gate.py", message)
+            self.assertIn("scripts/docs-gate.py", message)
+            code, _ = run_quality_and_escalation_gates(cfg, wt, ["allow:ci"], os.environ.copy())
+            self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

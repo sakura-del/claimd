@@ -146,6 +146,55 @@ class EtagPollingTests(unittest.TestCase):
         self.assertEqual((first, second), (1, 1))
         self.assertEqual(urlopen.call_count, 2)
 
+    def test_latest_completed_runs_are_mapped_from_rest(self) -> None:
+        payload = {
+            "workflow_runs": [
+                {
+                    "id": 21,
+                    "name": "CI",
+                    "conclusion": "success",
+                    "head_sha": "abc",
+                    "html_url": "https://example.invalid/21",
+                    "created_at": "2026-12-14T00:00:00Z",
+                },
+                {
+                    "id": 20,
+                    "name": "Release",
+                    "conclusion": "failure",
+                    "head_sha": "def",
+                    "html_url": "https://example.invalid/20",
+                    "created_at": "2026-12-13T00:00:00Z",
+                },
+            ]
+        }
+        urlopen = MagicMock(side_effect=[_FakeResponse(200, payload, etag='"runs"')])
+        token, slug, call = self._patched(urlopen)
+        with token, slug, call:
+            runs = gh_client.list_latest_base_runs(Path("repo"))
+
+        self.assertEqual(
+            [(run["databaseId"], run["conclusion"]) for run in runs],
+            [(21, "success"), (20, "failure")],
+        )
+        request = urlopen.call_args.args[0]
+        self.assertIn("/actions/runs", request.full_url)
+        self.assertIn("status=completed", request.full_url)
+        self.assertIn("per_page=20", request.full_url)
+
+    def test_401_evicts_cached_token(self) -> None:
+        error_401 = urllib.error.HTTPError(
+            "https://api.github.com/x", 401, "bad credentials", None, None
+        )
+        urlopen = MagicMock(side_effect=error_401)
+        gh_client._HTTP_TOKEN["token"] = "stale"
+        with patch.object(gh_client, "_repo_slug", return_value=("owner", "repo")), \
+                patch.object(gh_client.urllib.request, "urlopen", urlopen), \
+                patch.object(gh_client, "run_gh", return_value=_gh_result("[]")):
+            runs = gh_client.list_latest_base_runs(Path("repo"))
+
+        self.assertEqual(runs, [])
+        self.assertNotIn("token", gh_client._HTTP_TOKEN)
+
 
 if __name__ == "__main__":
     unittest.main()
