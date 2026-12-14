@@ -103,6 +103,7 @@ def invoke_claude(
     prompt: str,
     resume_session: str | None,
     headless_env: dict[str, str] | None = None,
+    read_only: bool = False,
 ) -> tuple[str | None, str, float, int]:
     """Invoke the configured runner while preserving the original worker API.
 
@@ -110,7 +111,7 @@ def invoke_claude(
     usage for cost visibility and budget circuit breakers.
     """
     env = headless_env if headless_env is not None else build_headless_env(cfg, 0)
-    result = create_runner(cfg).invoke(worktree, prompt, resume_session, env)
+    result = create_runner(cfg, read_only=read_only).invoke(worktree, prompt, resume_session, env)
     return result.session_id, result.summary, result.cost_usd, result.num_turns
 
 
@@ -381,6 +382,7 @@ def transition_needs_decision(
     branch: str,
     reason: str,
     skip_push: bool = False,
+    post_comment: bool = True,
 ) -> None:
     if not store.verify_epoch(issue_num, epoch):
         return
@@ -391,16 +393,17 @@ def transition_needs_decision(
     now = int(time.time())
     store.update_fields(issue_num, status="NEEDS_DECISION", worker_pgid=None, needs_decision_at=now)
     set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
-    post_fsm_comment(
-        cfg.repo_root,
-        issue_num,
-        f"⚠️ **触发升级门禁，转人工拍板（`NeedsDecision`）**\n\n```\n{reason[-3000:]}\n```\n\n"
-        "👉 **人工处理方式**：\n"
-        "1. 在评论区回复拍板结论，按需打上豁免标签（`allow:large-diff` / `allow:docs` / `allow:ci` / `allow:nix`）；\n"
-        "2. 移除 `status:needs-decision` 标签，L0 将自动唤醒原会话继续执行。"
-        + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
-        {"event": "needs_decision", "epoch": epoch},
-    )
+    if post_comment:
+        post_fsm_comment(
+            cfg.repo_root,
+            issue_num,
+            f"⚠️ **触发升级门禁，转人工拍板（`NeedsDecision`）**\n\n```\n{reason[-3000:]}\n```\n\n"
+            "👉 **人工处理方式**：\n"
+            "1. 在评论区回复拍板结论，按需打上豁免标签（`allow:large-diff` / `allow:docs` / `allow:ci` / `allow:nix`）；\n"
+            "2. 移除 `status:needs-decision` 标签，L0 将自动唤醒原会话继续执行。"
+            + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
+            {"event": "needs_decision", "epoch": epoch},
+        )
 
 
 def transition_released(
@@ -518,6 +521,41 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 cfg, wt_path, prompt, resume_session=None, headless_env=headless_env
             )
 
+        elif action == "plan":
+            if prompt_language == "en":
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    f"This issue is marked `mode:plan`: run a READ-ONLY planning pass for "
+                    f"GitHub Issue #{issue_num}: {issue_detail.get('title', '')}\n\n"
+                    f"### Issue details\n{issue_detail.get('body') or '(no body)'}\n\n"
+                    "You have no Edit/Write tools and must not modify the repository. Produce a "
+                    "reviewable implementation plan:\n"
+                    "1. root cause / current behavior;\n"
+                    "2. concrete changes per file;\n"
+                    "3. tests and verification plan;\n"
+                    "4. risks / rollback notes.\n"
+                    "The plan is your final summary and will be posted to the issue verbatim."
+                )
+            else:
+                prompt = UNTRUSTED_INPUT_GUARD + (
+                    f"该 Issue 带有 `mode:plan` 标签：请对 GitHub Issue #{issue_num}"
+                    f"（{issue_detail.get('title', '')}）做只读调研并输出实施计划，不要修改任何文件。\n\n"
+                    f"### Issue 详情\n{issue_detail.get('body') or '(无正文)'}\n\n"
+                    "你没有 Edit/Write 工具，禁止改动仓库。请输出可评审的实施计划：\n"
+                    "1. 根因 / 当前行为；\n"
+                    "2. 逐文件的具体改动点；\n"
+                    "3. 测试与验证计划；\n"
+                    "4. 风险与回滚点。\n"
+                    "计划就是你的最终 summary，将由 L0 原样贴到 Issue 等待人工拍板。"
+                )
+            session_id, summary, usage_cost, usage_turns = invoke_claude(
+                cfg,
+                wt_path,
+                prompt,
+                resume_session=None,
+                headless_env=headless_env,
+                read_only=True,
+            )
+
         elif action == "resume_decision":
             _, human_reply = latest_non_bot_comment_ts(
                 issue_detail,
@@ -594,6 +632,36 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
 
         # 检查显式放弃或升级协议头（取首个非空行，容忍前导空白/空行）
         first_line = next((ln.strip() for ln in summary.splitlines() if ln.strip()), "")
+        if action == "plan":
+            if first_line.startswith("NEEDS_DECISION:"):
+                transition_needs_decision(
+                    cfg, store, issue_num, epoch, wt_path, branch, summary, skip_push=True
+                )
+                return
+            plan_body = summary.strip() or "(planning pass returned no content)"
+            write_handoff(wt_path, issue_num, plan_body, cfg.base_ref)
+            post_fsm_comment(
+                cfg.repo_root,
+                issue_num,
+                "## 📐 只读实施计划（`mode:plan`）\n\n"
+                f"{plan_body[:12000]}\n\n"
+                "👉 **审核方式**：确认计划后同时移除 `mode:plan` 与 `status:needs-decision`，"
+                "L0 会用同一会话（`--resume`）继续实现；若只想改计划，请在评论补充说明。"
+                + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
+                {"event": "plan_proposed", "epoch": epoch},
+            )
+            transition_needs_decision(
+                cfg,
+                store,
+                issue_num,
+                epoch,
+                wt_path,
+                branch,
+                plan_body,
+                skip_push=True,
+                post_comment=False,
+            )
+            return
         if first_line.startswith("RELEASED:"):
             transition_released(cfg, store, issue_num, epoch, wt_path, summary)
             return
@@ -744,7 +812,9 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="claimd Headless Worker")
-    parser.add_argument("--action", required=True, choices=["fix", "resume_pr", "resume_decision"])
+    parser.add_argument(
+        "--action", required=True, choices=["fix", "resume_pr", "resume_decision", "plan"]
+    )
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--epoch", required=True, type=int)
     args = parser.parse_args()

@@ -116,6 +116,10 @@ Active workers: 0/2 slots; closed tasks: 3
 
 给 Issue 添加 `status:claim-ready` 即可入队。正常产出是 Draft PR，是否合并始终由人决定。
 
+## 计划模式（`mode:plan`）
+
+在 `status:claim-ready` 之外再加 `mode:plan`，可要求先出方案再改代码。Worker 会以只读方式运行（不授予 `Edit`/`Write` 与仓库门禁命令），把实施计划贴到 Issue 评论，并把任务停在 `status:needs-decision`，不提交、不推送。审核通过后**同时移除** `mode:plan` 与 `status:needs-decision`，同一 Claude 会话会以 `--resume` 进入实现模式；只移除其中一个会继续等待。
+
 ## 本地开发 + 远端 Linux 常驻双机协同
 
 在本地电脑开发，在远端 Linux 服务器运行确定性 daemon，两端可以安全地处理同一个 Issue 分支。
@@ -219,6 +223,7 @@ claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...
 | `allow:docs` | 允许修改配置的保护路径 |
 | `allow:ci` | 允许修改 `.github/` 工作流或 Action（`allow:docs` **不能**代替） |
 | `allow:nix` | 开启 Nix 检查时，允许无 hash 更新的 Nix 修改 |
+| `mode:plan` | 只读规划；需与 `status:needs-decision` 一起移除才算批准 |
 | `ci-broken` | 基准分支 CI 失败的确定性指纹事件 |
 
 恢复挂起 Issue：回复拍板结论、添加必要的 `allow:*`、移除 `status:needs-decision`。任何自动状态流转都不会 Merge PR。
