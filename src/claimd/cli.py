@@ -346,6 +346,8 @@ def _status_daemon(
         "active_workers": active,
         "closed_tasks": closed,
         "daily_cost_usd": round(float(daily_cost_usd), 6),
+        "runner": cfg.runner_provider,
+        "triage_enabled": cfg.triage_enabled,
     }
 
 
@@ -358,6 +360,7 @@ def _status_task(row) -> dict[str, object]:
         "updated_at": row["updated_at"],
         "total_cost_usd": round(float(row["total_cost_usd"] or 0.0), 6),
         "total_turns": int(row["total_turns"] or 0),
+        "task_provider": row["session_provider"] or None,
     }
 
 
@@ -383,14 +386,22 @@ def _print_status(cfg: Config, daemon_info: dict[str, object], rows: list) -> No
         else:
             print("No claimd tasks yet.")
         return
-    print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | COST   | LEASE_LEFT | BRANCH")
-    print("------+----------------+-------+------+-----------+------+--------+--------+------------+-------")
+    print(
+        "ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | TASK PROVIDER | PR   | "
+        "ROUNDS | COST   | LEASE_LEFT | BRANCH"
+    )
+    print(
+        "------+----------------+-------+------+-----------+---------------+------+"
+        "--------+--------+------------+-------"
+    )
     for row in rows:
         pid = row["worker_pgid"]
         alive = is_pgid_alive(pid)
+        provider = row["session_provider"] if "session_provider" in row.keys() else None
         print(
             f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
             f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
+            f"{str(provider or '-'):<13} | "
             f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
             f"{'$%.2f' % float(row['total_cost_usd'] or 0):<6} | "
             f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"

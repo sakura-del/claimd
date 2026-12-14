@@ -141,7 +141,7 @@ class StatusJsonTests(unittest.TestCase):
                 set(entry),
                 {
                     "issue_number", "status", "pr_number", "epoch", "updated_at",
-                    "total_cost_usd", "total_turns",
+                    "total_cost_usd", "total_turns", "task_provider",
                 },
             )
             self.assertEqual(entry["issue_number"], 42)
@@ -151,7 +151,9 @@ class StatusJsonTests(unittest.TestCase):
             self.assertEqual(entry["updated_at"], task["updated_at"])
             self.assertEqual(entry["total_cost_usd"], 0.0)
             self.assertEqual(entry["total_turns"], 0)
+            self.assertIsNone(entry["task_provider"])
             self.assertEqual(payload["daemon"]["daily_cost_usd"], 0.0)
+            self.assertEqual(payload["daemon"]["runner"], "claude")
 
     def test_default_table_output_is_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,11 +167,14 @@ class StatusJsonTests(unittest.TestCase):
             store = TaskStore(runtime / "state.db")
             try:
                 store.try_claim_issue(7, repo, [], lease_sec=600)
+                store.update_fields(7, session_provider="codex")
             finally:
                 store.close()
             code, output = self._status(repo, runtime, as_json=False)
             self.assertEqual(code, 0)
             self.assertIn("ISSUE | STATUS", output)
+            self.assertIn("TASK PROVIDER", output)
+            self.assertIn("codex", output)
             self.assertIn("Active workers:", output)
             with self.assertRaises(json.JSONDecodeError):
                 json.loads(output)
