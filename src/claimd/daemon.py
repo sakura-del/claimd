@@ -426,6 +426,10 @@ def scan_needs_decision(
 
         if "status:needs-decision" in labels:
             continue
+        if "mode:plan" in labels:
+            # 计划模式下必须等人工同时移除 mode:plan 与 status:needs-decision。
+            log.info("Issue #%d still has mode:plan; waiting for plan approval", issue_num)
+            continue
 
         # 人工已移除 status:needs-decision 标签
         if dry_run:
@@ -669,9 +673,15 @@ def scan_claimable_issues(
 
         labels = [lb["name"] for lb in item.get("labels", [])]
         allow_flags = extract_allow_flags(labels)
+        worker_action = "plan" if "mode:plan" in labels else "fix"
 
         if dry_run:
-            log.info("[DryRun] Would claim issue #%d (%s)", issue_num, item.get("title"))
+            log.info(
+                "[DryRun] Would claim issue #%d (%s, action=%s)",
+                issue_num,
+                item.get("title"),
+                worker_action,
+            )
             available_slots -= 1
             continue
 
@@ -712,7 +722,7 @@ def scan_claimable_issues(
                 "lease_until": claimed["lease_until"],
             },
         )
-        spawn_worker(cfg, store, issue_num, claimed["epoch"], action="fix", slot=slot)
+        spawn_worker(cfg, store, issue_num, claimed["epoch"], action=worker_action, slot=slot)
         if budget is not None:
             budget.consume()
         available_slots -= 1

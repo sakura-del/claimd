@@ -34,6 +34,7 @@ REQUIRED_LABELS = {
     "status:blocked-ci": "FBCA04",
     "status:failed": "B60205",
     "status:released": "BFD4F2",
+    "mode:plan": "6E7781",
     "bug": "D73A4A",
     "ci-broken": "B60205",
     "needs_proposal": "EDEDED",

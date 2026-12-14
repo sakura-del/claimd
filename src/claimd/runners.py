@@ -53,6 +53,9 @@ ALLOWED_TOOLS = (
     "Bash(npm run:*)", "Bash(pnpm run:*)", "Bash(pnpm test:*)", "Bash(pnpm typecheck:*)",
     "Bash(npx vitest run:*)",
 )
+# `mode:plan` 只读规划：去掉写文件工具，并禁止注入仓库内脚本执行入口，
+# 避免“只出计划”阶段顺手改代码或跑会写盘的测试。
+READ_ONLY_TOOLS = tuple(tool for tool in ALLOWED_TOOLS if tool not in ("Edit", "Write"))
 TRANSIENT_FAILURE_MARKERS = (
     "econnreset", "connection dropped", "connection error", "socket hang up",
     "etimedout", "econnrefused", "epipe", "ssl_error", "ssl error", "fetch failed",
@@ -61,8 +64,9 @@ TRANSIENT_FAILURE_MARKERS = (
 
 
 class ClaudeRunner:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, read_only: bool = False):
         self.cfg = cfg
+        self.read_only = read_only
 
     def invoke(
         self,
@@ -87,34 +91,15 @@ class ClaudeRunner:
     def _invoke_once(
         self, worktree: Path, prompt: str, resume_session: str | None, env: dict[str, str]
     ) -> RunnerResult:
-        cfg = self.cfg
-        cmd = [
-            "claude", "-p", prompt, "--output-format", "json",
-            "--max-turns", str(cfg.claude_max_turns),
-        ]
-        if cfg.claude_strict_mcp:
-            cmd.append("--strict-mcp-config")
-        if cfg.claude_mcp_config:
-            cmd.extend(["--mcp-config", cfg.claude_mcp_config])
-        for tool in ALLOWED_TOOLS:
-            cmd.extend(["--allowedTools", tool])
-        # Permit the repository's exact deterministic checks without allowing git push/PR writes.
-        for gate_command in (cfg.test_cmd, cfg.docs_cmd, cfg.custom_script):
-            if gate_command.strip():
-                cmd.extend(["--allowedTools", f"Bash({gate_command.strip()}:*)"])
-        if cfg.claude_model:
-            cmd.extend(["--model", cfg.claude_model])
-        if resume_session:
-            cmd.extend(["--resume", resume_session])
         result = subprocess.run(
-            cmd,
+            self._build_command(prompt, resume_session),
             cwd=worktree,
             env=env,
             text=True,
             encoding="utf-8",
             errors="replace",
             capture_output=True,
-            timeout=cfg.claude_timeout_sec,
+            timeout=self.cfg.claude_timeout_sec,
             check=False,
             stdin=subprocess.DEVNULL,
         )
@@ -143,10 +128,34 @@ class ClaudeRunner:
             _as_int(payload.get("num_turns")),
         )
 
+    def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
+        cfg = self.cfg
+        cmd = [
+            "claude", "-p", prompt, "--output-format", "json",
+            "--max-turns", str(cfg.claude_max_turns),
+        ]
+        if cfg.claude_strict_mcp:
+            cmd.append("--strict-mcp-config")
+        if cfg.claude_mcp_config:
+            cmd.extend(["--mcp-config", cfg.claude_mcp_config])
+        tools = READ_ONLY_TOOLS if self.read_only else ALLOWED_TOOLS
+        for tool in tools:
+            cmd.extend(["--allowedTools", tool])
+        # Permit the repository's exact deterministic checks without allowing git push/PR writes.
+        if not self.read_only:
+            for gate_command in (cfg.test_cmd, cfg.docs_cmd, cfg.custom_script):
+                if gate_command.strip():
+                    cmd.extend(["--allowedTools", f"Bash({gate_command.strip()}:*)"])
+        if cfg.claude_model:
+            cmd.extend(["--model", cfg.claude_model])
+        if resume_session:
+            cmd.extend(["--resume", resume_session])
+        return cmd
 
-def create_runner(cfg: Config) -> AgentRunner:
+
+def create_runner(cfg: Config, read_only: bool = False) -> AgentRunner:
     if cfg.runner_provider == "claude":
-        return ClaudeRunner(cfg)
+        return ClaudeRunner(cfg, read_only=read_only)
     raise ValueError(
         f"Unsupported runner provider {cfg.runner_provider!r}; "
         "claimd ships Claude Code, with codex/opencode/custom reserved for adapters"

@@ -116,6 +116,10 @@ Active workers: 0/2 slots; closed tasks: 3
 
 Label an issue `status:claim-ready` to enqueue it. A Draft PR is the normal terminal output; a human always decides whether to merge.
 
+## Plan mode (`mode:plan`)
+
+Add `mode:plan` alongside `status:claim-ready` when you want a design proposal before code edits. The worker runs a read-only pass (`Edit`/`Write` and repo gate commands are not granted), posts the implementation plan as an issue comment, and parks the task in `status:needs-decision` without committing or pushing. To approve, remove **both** `mode:plan` and `status:needs-decision`; the same Claude session resumes (`--resume`) in implementation mode. Removing only one label keeps the task parked.
+
 ## Dual-machine production guide
 
 Use your laptop for development and a remote Linux host for the deterministic daemon. Both can safely work on the same issue branch.
@@ -219,6 +223,7 @@ Each repository still uses its own `.claimd.toml`, `state.db`, and worktree root
 | `allow:docs` | Permit configured protected paths |
 | `allow:ci` | Permit `.github/` workflow or action changes (`allow:docs` does **not** cover them) |
 | `allow:nix` | Permit a Nix change without a hash update when `nix_hash_check` is enabled |
+| `mode:plan` | Read-only planning pass; approving requires removing it together with `status:needs-decision` |
 | `ci-broken` | Deterministic base-branch CI incident fingerprint |
 
 To resume a suspended issue, reply with the decision, add the required `allow:*` labels, and remove `status:needs-decision`. No automatic transition merges a PR.
