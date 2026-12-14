@@ -326,12 +326,16 @@ def _pr_summary_from_rest(item: dict[str, Any]) -> dict[str, Any]:
     head = item.get("head") or {}
     base = item.get("base") or {}
     user = item.get("user") or {}
+    head_repo = (head.get("repo") or {}).get("full_name") or ""
+    base_repo = (base.get("repo") or {}).get("full_name") or ""
     return {
         "number": int(item.get("number") or 0),
         "title": item.get("title") or "",
+        "body": item.get("body") or "",
         "head_ref": head.get("ref") or "",
         "head_sha": head.get("sha") or "",
         "base_ref": base.get("ref") or "",
+        "is_cross_repo": bool(head_repo and base_repo and head_repo != base_repo),
         "draft": bool(item.get("draft")),
         "author": user.get("login") or "",
         "labels": [lb.get("name", "") for lb in item.get("labels") or []],
@@ -346,9 +350,11 @@ def _pr_summary_from_gh(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "number": int(item.get("number") or 0),
         "title": item.get("title") or "",
+        "body": item.get("body") or "",
         "head_ref": item.get("headRefName") or "",
         "head_sha": item.get("headRefOid") or "",
         "base_ref": item.get("baseRefName") or "",
+        "is_cross_repo": bool(item.get("isCrossRepository")),
         "draft": bool(item.get("isDraft")),
         "author": author.get("login") or "",
         "labels": [lb.get("name", "") for lb in item.get("labels") or []],
@@ -374,7 +380,8 @@ def list_open_prs(repo_root: Path, per_page: int = 50) -> list[dict[str, Any]]:
         [
             "pr", "list", "--state", "open", "--limit", str(per_page),
             "--json",
-            "number,title,isDraft,headRefName,headRefOid,baseRefName,author,labels,url,updatedAt,createdAt",
+            "number,title,body,isDraft,headRefName,headRefOid,baseRefName,author,labels,url,"
+            "updatedAt,createdAt,isCrossRepository",
         ],
         cwd=repo_root,
         check=False,

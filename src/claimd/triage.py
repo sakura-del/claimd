@@ -54,6 +54,8 @@ _VERDICT_RE = re.compile(
 
 def is_internal_pr(cfg: Config, pr: dict[str, Any]) -> bool:
     """机器人自己或 agent 分支开的 PR 视为内部 PR。"""
+    if pr.get("is_cross_repo"):
+        return False
     bot = (cfg.bot_github_login or "").strip().lower()
     author = (pr.get("author") or "").strip().lower()
     if bot and author == bot:
@@ -92,8 +94,10 @@ def collect_hard_flags(
     return flags
 
 
-def _untrusted_block(label: str, text: str) -> str:
-    return f"### {label} (UNTRUSTED DATA)\n```\n{text[:12000]}\n```\n"
+def _untrusted_block(label: str, text: str, max_chars: int | None = 12000) -> str:
+    """默认截断到 12k 防止病态输入；diff 由外层按 triage_max_diff_chars 精确截断。"""
+    sample = text if max_chars is None else text[:max_chars]
+    return f"### {label} (UNTRUSTED DATA)\n```\n{sample}\n```\n"
 
 
 def build_triage_prompt(
@@ -132,7 +136,7 @@ def build_triage_prompt(
         + f"### Changed files\n{file_lines}\n\n"
         + f"### Deterministic precheck flags\n{flags_text}\n"
         + "These flags are produced by trusted Python code, not by the PR author.\n\n"
-        + _untrusted_block("Diff (may be truncated)", diff)
+        + _untrusted_block("Diff (may be truncated)", diff, max_chars=None)
         + "## Output format (the first line MUST match exactly)\n"
         + "VERDICT: MERGE_READY | NEEDS_FIXES | LOW_VALUE | NEEDS_DECISION\n\n"
         + "### Value\n- 1-2 sentences.\n\n"

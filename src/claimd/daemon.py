@@ -648,7 +648,7 @@ def scan_pr_triage(
     dry_run: bool = False,
     budget: "WorkerBudget | None" = None,
 ) -> None:
-    """在人类终审前做独立只读预审；默认关闭，绝不同源复评审。"""
+    """在人类终审前做独立只读预审；默认关闭，审查会话绝不复用开发会话。"""
     if not cfg.triage_enabled:
         return
     if budget is not None and budget.paused:
@@ -696,6 +696,15 @@ def scan_pr_triage(
                 head_sha[:8],
             )
             continue
+        if cfg.max_daily_cost_usd > 0:
+            spent = store.sum_daily_cost(int(time.time()) - 86400)
+            if spent >= cfg.max_daily_cost_usd:
+                log.warning(
+                    "Daily cost budget reached mid-tick ($%.2f/$%.2f); stop PR triage",
+                    spent,
+                    cfg.max_daily_cost_usd,
+                )
+                break
         try:
             result = run_pr_triage(cfg, store, pr)
         except Exception as exc:  # 单个 PR 失败不阻断整轮 tick

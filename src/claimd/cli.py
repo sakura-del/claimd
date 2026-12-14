@@ -576,37 +576,47 @@ def command_triage(args: argparse.Namespace) -> int:
     cfg = load_config(args.repo)
     cfg.ensure_dirs()
     store = TaskStore(cfg.db_path)
-    prs = list_open_prs(cfg.repo_root)
-    pr = next((item for item in prs if int(item.get("number") or 0) == args.pr_number), None)
-    if pr is None:
-        print(f"[FAIL] PR #{args.pr_number} not found among open pull requests", file=sys.stderr)
-        return 1
-    if not cfg.triage_enabled and not args.force:
-        print(
-            "[FAIL] [triage].enabled is false; pass --force for a one-off review",
-            file=sys.stderr,
+    try:
+        prs = list_open_prs(cfg.repo_root)
+        pr = next(
+            (item for item in prs if int(item.get("number") or 0) == args.pr_number),
+            None,
         )
-        return 2
-    prior = store.get_pr_triage(args.pr_number)
-    if prior and prior.get("last_triaged_sha") == pr.get("head_sha") and not args.force:
+        if pr is None:
+            print(
+                f"[FAIL] PR #{args.pr_number} not found among open pull requests",
+                file=sys.stderr,
+            )
+            return 1
+        if not cfg.triage_enabled and not args.force:
+            print(
+                "[FAIL] [triage].enabled is false; pass --force for a one-off review",
+                file=sys.stderr,
+            )
+            return 2
+        prior = store.get_pr_triage(args.pr_number)
+        if prior and prior.get("last_triaged_sha") == pr.get("head_sha") and not args.force:
+            print(
+                f"[SKIP] PR #{args.pr_number} already triaged at "
+                f"{(pr.get('head_sha') or '')[:8]} (use --force)"
+            )
+            return 0
+        result = run_pr_triage(cfg, store, pr, dry_run=args.dry_run)
+        if result.get("dry_run"):
+            print(
+                f"[DRY-RUN] PR #{args.pr_number}: prompt={result['prompt_chars']} chars, "
+                f"hard_flags={result.get('hard_flags') or 'none'}"
+            )
+            return 0
         print(
-            f"[SKIP] PR #{args.pr_number} already triaged at "
-            f"{(pr.get('head_sha') or '')[:8]} (use --force)"
+            f"PR #{result['pr_number']} -> {result['verdict']} "
+            f"(label={result.get('label') or '-'}, "
+            f"cost=${float(result.get('cost_usd') or 0.0):.4f}, "
+            f"turns={int(result.get('num_turns') or 0)})"
         )
         return 0
-    result = run_pr_triage(cfg, store, pr, dry_run=args.dry_run)
-    if result.get("dry_run"):
-        print(
-            f"[DRY-RUN] PR #{args.pr_number}: prompt={result['prompt_chars']} chars, "
-            f"hard_flags={result.get('hard_flags') or 'none'}"
-        )
-        return 0
-    print(
-        f"PR #{result['pr_number']} -> {result['verdict']} "
-        f"(label={result.get('label') or '-'}, cost=${float(result.get('cost_usd') or 0.0):.4f}, "
-        f"turns={int(result.get('num_turns') or 0)})"
-    )
-    return 0
+    finally:
+        store.close()
 
 
 def build_parser() -> argparse.ArgumentParser:

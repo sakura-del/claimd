@@ -211,5 +211,66 @@ class PrTriageBudgetTests(unittest.TestCase):
                 store.close()
 
 
+class TriagePromptPassThroughTests(unittest.TestCase):
+    """审查员反馈：大 diff 不得被内层静默截断；PR body 必须从列表接口透传。"""
+
+    def test_large_diff_reaches_prompt_without_inner_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp), env={})
+            diff = "a" * 25000 + "TAIL_MARKER_9c1f\n"
+            prompt = triage.build_triage_prompt(
+                cfg, _pr(3, "a" * 40, body="Closes #1"), [], diff, []
+            )
+            self.assertIn("TAIL_MARKER_9c1f", prompt)
+            self.assertGreaterEqual(len(prompt), len(diff))
+
+    def test_pr_body_and_cross_repo_survive_summary(self) -> None:
+        rest = gh_client._pr_summary_from_rest(
+            {
+                "number": 9,
+                "title": "t",
+                "body": "body from rest",
+                "head": {
+                    "ref": "agent/issue-1",
+                    "sha": "s",
+                    "repo": {"full_name": "fork/r"},
+                },
+                "base": {"ref": "main", "repo": {"full_name": "sakura-del/r"}},
+                "user": {"login": "alice"},
+                "draft": False,
+                "labels": [],
+                "html_url": "u",
+                "updated_at": "t",
+                "created_at": "t",
+            }
+        )
+        self.assertEqual(rest["body"], "body from rest")
+        self.assertTrue(rest["is_cross_repo"])
+        gh = gh_client._pr_summary_from_gh(
+            {
+                "number": 9,
+                "title": "t",
+                "body": "body from gh",
+                "headRefName": "agent/issue-1",
+                "headRefOid": "s",
+                "baseRefName": "main",
+                "author": {"login": "alice"},
+                "labels": [],
+                "url": "u",
+                "updatedAt": "t",
+                "createdAt": "t",
+                "isCrossRepository": False,
+            }
+        )
+        self.assertEqual(gh["body"], "body from gh")
+        self.assertFalse(gh["is_cross_repo"])
+
+    def test_cross_repo_branch_prefix_is_not_internal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp), env={})
+            pr = _pr(11, "s" * 40, head_ref="agent/issue-1", is_cross_repo=True)
+            self.assertFalse(triage.is_internal_pr(cfg, pr))
+
+
 if __name__ == "__main__":
     unittest.main()
