@@ -83,7 +83,7 @@ From a source checkout:
 python -m pip install -e .
 ```
 
-Host prerequisites are Python 3.11+, `git`, an authenticated GitHub CLI (`gh auth login`), and Claude Code (`claude`). No Python runtime package is downloaded by `claimd` itself.
+Host prerequisites are Python 3.11+, `git`, an authenticated GitHub CLI (`gh auth login`), and one coding-agent CLI on PATH: `claude` (default), `codex`, or `gemini`. No Python runtime package is downloaded by `claimd` itself.
 
 ### Initialize a repository
 
@@ -185,7 +185,7 @@ Tags `v*` publish `ghcr.io/sakura-del/claimd:latest`, `:<tag>`, and `:<major.min
 
 ## Configuration
 
-`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. Cost guards live in `[daemon]`: `max_cost_per_issue_usd` and `max_daily_cost_usd` (0 = unlimited); `claimd status` shows each task's `total_cost_usd` / `total_turns` plus the daemon's 24h `daily_cost_usd`. See the commented generated file and [`examples/`](./examples/).
+`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[triage]`, `[gates]`, `[paths]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. Cost guards live in `[daemon]`: `max_cost_per_issue_usd` and `max_daily_cost_usd` (0 = unlimited); `claimd status` shows each task's `total_cost_usd` / `total_turns` plus the daemon's 24h `daily_cost_usd`. See the commented generated file and [`examples/`](./examples/).
 
 ## Multi-repo orchestration
 
@@ -228,15 +228,19 @@ Each repository still uses its own `.claimd.toml`, `state.db`, and worktree root
 
 To resume a suspended issue, reply with the decision, add the required `allow:*` labels, and remove `status:needs-decision`. No automatic transition merges a PR.
 
-## AgentRunner extension point
+## Runner adapters
 
-Claude Code is the default runner. [`src/claimd/runners.py`](./src/claimd/runners.py) defines the small standard-library interface:
+[`src/claimd/runners.py`](./src/claimd/runners.py) ships a standard-library registry with three built-in backends — Claude Code (`claude`, default), OpenAI Codex CLI (`codex`), and Google Gemini CLI (`gemini`) — behind one interface:
 
 ```python
-invoke(worktree, prompt, resume_session, env) -> RunnerResult(session_id, summary)
+invoke(worktree, prompt, resume_session, env) -> RunnerResult(
+    session_id, summary, cost_usd, num_turns, provider
+)
 ```
 
-Set `[runner] provider = "claude"` explicitly or leave the default. `codex`, `opencode`, and `custom` are reserved provider names for community adapters; they fail loudly until implemented rather than silently invoking a different tool.
+Select the backend with `[runner].provider`; `model`, `timeout_sec`, `max_turns`, and `extra_args` override the legacy `[claude]` values (empty / `0` falls back). Read-only passes (`mode:plan` and `[triage]`) use each CLI's own read-only mode: Claude gets `READ_ONLY_TOOLS` only, Codex runs `--sandbox read-only`, Gemini gets no auto-edit approval. Worker sessions get write access (`workspace-write` / `auto_edit`).
+
+Sessions are scoped per backend: `issue_tasks` persists `(session_provider, session_id)`, and on a backend switch claimd never forwards the old CLI's session id — it drops native resume once and continues from `.claimd-handoff.md`. This prevents silent cross-CLI session confusion. Additional adapters can call `register_runner(name, cls)`; `create_runner(..., provider_override=...)` also lets `[triage].provider` cross-review with a different backend than the worker.
 
 ## PyPI Trusted Publishing
 

@@ -17,6 +17,7 @@ from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive
 from .gh_client import ensure_labels, get_authenticated_login, list_open_prs
 from .multi import MultiRepoDaemon, MultiRepoError, load_multi_config
+from .runners import runner_binary
 from .templates import write_github_templates
 from .triage import run_pr_triage
 
@@ -56,11 +57,16 @@ strict_mcp = true
 mcp_config = ""
 
 [runner]
-provider = "claude"  # Extension point: codex / opencode / custom.
+provider = "claude"  # "claude" | "codex" | "gemini".
+model = ""  # Empty = [claude].model; per-backend model override.
+timeout_sec = 0  # 0 = [claude].timeout_sec.
+max_turns = 0  # 0 = [claude].max_turns.
+extra_args = []  # Extra CLI args forwarded verbatim to the backend.
 
 [triage]
 enabled = false  # Native read-only PR pre-review (independent session, never reuses worker).
 scope = "all"  # "external" | "internal" | "all"
+provider = ""  # Empty = [runner].provider; e.g. claude writes, codex reviews.
 model = ""  # Empty = [claude].model; set a different model for cross-review.
 max_turns = 12
 max_diff_chars = 40000
@@ -214,9 +220,49 @@ def command_doctor(args: argparse.Namespace) -> int:
         "Python",
         sys.version.split()[0],
     )
-    for executable in ("git", "gh", "claude"):
+    cfg = None
+    try:
+        cfg = load_config(args.repo)
+        _check(
+            results,
+            "OK",
+            "config",
+            f"{cfg.repo_root / '.claimd.toml'} (base={cfg.base_branch}, runner={cfg.runner_provider})",
+        )
+    except Exception as exc:
+        _check(results, "FAIL", "config", str(exc))
+
+    for executable in ("git", "gh"):
         path = shutil.which(executable)
         _check(results, "OK" if path else "FAIL", executable, path or "not found on PATH")
+
+    if cfg is not None:
+        primary = runner_binary(cfg.runner_provider)
+        path = shutil.which(primary)
+        _check(
+            results,
+            "OK" if path else "FAIL",
+            f"runner ({primary})",
+            path or f"not found on PATH (runner_provider={cfg.runner_provider})",
+        )
+        if path:
+            version = _run([primary, "--version"])
+            _check(
+                results,
+                "OK" if version.returncode == 0 else "FAIL",
+                f"{primary} --version",
+                (version.stdout or version.stderr).strip(),
+            )
+        if cfg.triage_enabled:
+            triage_binary = runner_binary(cfg.effective_triage_provider)
+            if triage_binary != primary:
+                triage_path = shutil.which(triage_binary)
+                _check(
+                    results,
+                    "OK" if triage_path else "FAIL",
+                    f"triage runner ({triage_binary})",
+                    triage_path or "not found on PATH",
+                )
 
     if shutil.which("gh"):
         auth = _run(["gh", "auth", "status"])
@@ -231,17 +277,6 @@ def command_doctor(args: argparse.Namespace) -> int:
                     "gh token scopes",
                     f"broad classic PAT scopes ({', '.join(broad)}); prefer a fine-grained PAT scoped to target repos (Contents, Issues, Pull requests)",
                 )
-    if shutil.which("claude"):
-        version = _run(["claude", "--version"])
-        _check(results, "OK" if version.returncode == 0 else "FAIL", "Claude Code", (version.stdout or version.stderr).strip())
-
-    try:
-        cfg = load_config(args.repo)
-        _check(results, "OK", "config", f"{cfg.repo_root / '.claimd.toml'} (base={cfg.base_branch}, runner={cfg.runner_provider})")
-    except Exception as exc:
-        _check(results, "FAIL", "config", str(exc))
-        cfg = None
-
     repo = cfg.repo_root if cfg else Path(args.repo).resolve()
     for key in ("user.name", "user.email"):
         value = _run(["git", "config", "--get", key], cwd=repo)

@@ -62,6 +62,7 @@ class Config:
 
     triage_enabled: bool = False
     triage_scope: str = "all"
+    triage_provider: str = ""
     triage_model: str = ""
     triage_max_turns: int = 12
     triage_max_diff_chars: int = 40000
@@ -110,11 +111,19 @@ class Config:
     max_failed_attempts: int = 3
     failure_window_hours: int = 6
     runner_provider: str = "claude"
+    runner_model: str = ""
+    runner_timeout_sec: int = 0
+    runner_max_turns: int = 0
+    runner_extra_args: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.repo_root = Path(self.repo_root).expanduser().resolve()
         lang = str(self.pr_language or "auto").strip().lower()
         self.pr_language = lang if lang in {"auto", "en", "zh"} else "auto"
+        self.runner_provider = str(self.runner_provider or "claude").strip().lower()
+        self.triage_provider = str(self.triage_provider or "").strip().lower()
+        self.runner_model = str(self.runner_model or "").strip()
+        self.runner_extra_args = [str(item) for item in self.runner_extra_args]
         scope = str(self.triage_scope or "all").strip().lower()
         self.triage_scope = scope if scope in {"all", "internal", "external"} else "all"
         self.triage_notify_on = [str(item).strip().lower() for item in self.triage_notify_on]
@@ -133,6 +142,26 @@ class Config:
     def bot_login(self) -> str:
         """Preferred alias; ``bot_github_login`` remains the internal field name."""
         return self.bot_github_login
+
+    @property
+    def effective_runner_model(self) -> str:
+        """``[runner].model`` with legacy fallback to ``[claude].model``."""
+        return self.runner_model or self.claude_model
+
+    @property
+    def effective_runner_timeout_sec(self) -> int:
+        """``[runner].timeout_sec`` with legacy fallback to ``[claude].timeout_sec``."""
+        return self.runner_timeout_sec or self.claude_timeout_sec
+
+    @property
+    def effective_runner_max_turns(self) -> int:
+        """``[runner].max_turns`` with legacy fallback to ``[claude].max_turns``."""
+        return self.runner_max_turns or self.claude_max_turns
+
+    @property
+    def effective_triage_provider(self) -> str:
+        """Triage backend; empty means "same as the worker backend"."""
+        return self.triage_provider or self.runner_provider
 
     def ensure_dirs(self) -> None:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -157,6 +186,7 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_PR_LANGUAGE": ("pr_language", "str"),
     "CLAIMD_TRIAGE_ENABLED": ("triage_enabled", "bool"),
     "CLAIMD_TRIAGE_SCOPE": ("triage_scope", "str"),
+    "CLAIMD_TRIAGE_PROVIDER": ("triage_provider", "str"),
     "CLAIMD_TRIAGE_MODEL": ("triage_model", "str"),
     "CLAIMD_TRIAGE_MAX_TURNS": ("triage_max_turns", "int"),
     "CLAIMD_TRIAGE_MAX_DIFF_CHARS": ("triage_max_diff_chars", "int"),
@@ -198,6 +228,10 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_MAX_FAILED_ATTEMPTS": ("max_failed_attempts", "int"),
     "CLAIMD_FAILURE_WINDOW_HOURS": ("failure_window_hours", "int"),
     "CLAIMD_RUNNER_PROVIDER": ("runner_provider", "str"),
+    "CLAIMD_RUNNER_MODEL": ("runner_model", "str"),
+    "CLAIMD_RUNNER_TIMEOUT": ("runner_timeout_sec", "int"),
+    "CLAIMD_RUNNER_MAX_TURNS": ("runner_max_turns", "int"),
+    "CLAIMD_RUNNER_EXTRA_ARGS": ("runner_extra_args", "list"),
 }
 
 
@@ -245,7 +279,8 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "retry_backoff_sec": "claude_retry_backoff_sec",
         },
         "triage": {
-            "enabled": "triage_enabled", "scope": "triage_scope", "model": "triage_model",
+            "enabled": "triage_enabled", "scope": "triage_scope",
+            "provider": "triage_provider", "model": "triage_model",
             "max_turns": "triage_max_turns", "max_diff_chars": "triage_max_diff_chars",
             "require_ci_green": "triage_require_ci_green",
             "max_cost_per_pr_usd": "triage_max_cost_per_pr_usd",
@@ -261,7 +296,11 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
         },
         "isolation": {"port_base": "port_base", "worktree_init_cmd": "worktree_init_cmd"},
         "paths": {"runtime_dir": "runtime_dir", "worktree_root": "worktree_root"},
-        "runner": {"provider": "runner_provider"},
+        "runner": {
+            "provider": "runner_provider", "model": "runner_model",
+            "timeout_sec": "runner_timeout_sec", "max_turns": "runner_max_turns",
+            "extra_args": "runner_extra_args",
+        },
     }
     for section, fields in section_fields.items():
         section_data = data.get(section, {})

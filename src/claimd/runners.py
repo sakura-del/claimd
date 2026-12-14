@@ -6,7 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Type
 
 from .config import Config
 
@@ -17,6 +17,7 @@ class RunnerResult:
     summary: str
     cost_usd: float = 0.0
     num_turns: int = 0
+    provider: str = ""
 
 
 def _as_float(value: object) -> float:
@@ -31,6 +32,42 @@ def _as_int(value: object) -> int:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0
+
+
+def _json_events(stdout: str) -> list[dict[str, object]]:
+    """Parse JSONL events, tolerating a single JSON object/array as well."""
+    text = (stdout or "").strip()
+    if not text:
+        return []
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        return [payload]
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    events: list[dict[str, object]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+    return events
+
+
+def _cost_from_usage(value: object) -> float:
+    if not isinstance(value, dict):
+        return 0.0
+    for key in ("total_cost_usd", "cost_usd", "total_cost"):
+        if key in value:
+            return _as_float(value[key])
+    return 0.0
 
 
 class AgentRunner(Protocol):
@@ -67,7 +104,43 @@ TRANSIENT_FAILURE_MARKERS = (
 )
 
 
-class ClaudeRunner:
+def resolve_resume_session(
+    worktree: Path,
+    prompt: str,
+    stored_session_id: str | None,
+    stored_provider: str | None,
+    target_provider: str,
+) -> tuple[str | None, str, bool]:
+    """Return ``(effective_resume_id, effective_prompt, switched_backend)``.
+
+    - No stored session id: nothing to resume.
+    - A stored id with an empty provider is legacy data; v0.5.0 is the first
+      release with multiple backends, so the only possible writer was Claude.
+    - When the stored provider differs from the target provider the native
+      resume id is dropped (never leak a foreign id into another CLI) and the
+      worktree handoff is injected into the prompt once.
+    """
+    if not stored_session_id:
+        return None, prompt, False
+    effective_provider = str(stored_provider or "").strip().lower() or "claude"
+    target = str(target_provider or "").strip().lower()
+    if effective_provider == target:
+        return stored_session_id, prompt, False
+
+    handoff = worktree / ".claimd-handoff.md"
+    context = handoff.read_text(encoding="utf-8") if handoff.exists() else ""
+    if context.strip():
+        merged = f"Previous session handoff:\n{context}\n\nCurrent task:\n{prompt}"
+    else:
+        merged = prompt
+    return None, merged, True
+
+
+class _SubprocessRunner:
+    """Shared subprocess plumbing: retries, timeout, handoff fallback, dead stdin."""
+
+    provider = ""
+
     def __init__(
         self,
         cfg: Config,
@@ -79,6 +152,34 @@ class ClaudeRunner:
         self.read_only = read_only
         self.model_override = (model_override or "").strip()
         self.max_turns_override = max_turns_override
+
+    @property
+    def binary(self) -> str:
+        return runner_binary(self.provider)
+
+    @property
+    def model(self) -> str:
+        return (
+            self.model_override
+            or getattr(self.cfg, "effective_runner_model", "")
+            or getattr(self.cfg, "claude_model", "")
+        )
+
+    @property
+    def max_turns(self) -> int:
+        if self.max_turns_override is not None:
+            return self.max_turns_override
+        return (
+            getattr(self.cfg, "effective_runner_max_turns", 0)
+            or getattr(self.cfg, "claude_max_turns", 80)
+        )
+
+    @property
+    def timeout_sec(self) -> int:
+        return (
+            getattr(self.cfg, "effective_runner_timeout_sec", 0)
+            or getattr(self.cfg, "claude_timeout_sec", 5100)
+        )
 
     def invoke(
         self,
@@ -96,7 +197,10 @@ class ClaudeRunner:
                 if attempt >= attempts or not transient:
                     raise
                 delay = max(1, self.cfg.claude_retry_backoff_sec) * attempt
-                print(f"[claimd] transient runner failure; retrying in {delay}s: {exc}"[:600], file=sys.stderr)
+                print(
+                    f"[claimd] transient runner failure; retrying in {delay}s: {exc}"[:600],
+                    file=sys.stderr,
+                )
                 time.sleep(delay)
         raise RuntimeError("runner retries exhausted")  # pragma: no cover
 
@@ -111,7 +215,7 @@ class ClaudeRunner:
             encoding="utf-8",
             errors="replace",
             capture_output=True,
-            timeout=self.cfg.claude_timeout_sec,
+            timeout=self.timeout_sec,
             check=False,
             stdin=subprocess.DEVNULL,
         )
@@ -124,33 +228,24 @@ class ClaudeRunner:
             detail = "\n".join(
                 part.strip() for part in (result.stderr, result.stdout) if part and part.strip()
             )
-            raise RuntimeError(f"claude exited {result.returncode}: {detail[-4000:]}")
-        try:
-            payload = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                "claude returned non-JSON output "
-                f"(exit={result.returncode}): stdout={result.stdout[-1000:]!r} "
-                f"stderr={result.stderr[-1000:]!r}"
-            ) from exc
-        return RunnerResult(
-            payload.get("session_id"),
-            payload.get("result", "").strip(),
-            _as_float(payload.get("total_cost_usd")),
-            _as_int(payload.get("num_turns")),
-        )
+            raise RuntimeError(f"{self.binary} exited {result.returncode}: {detail[-4000:]}")
+        return self._parse_output(result.stdout)
+
+    def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
+        raise NotImplementedError
+
+    def _parse_output(self, stdout: str) -> RunnerResult:
+        raise NotImplementedError
+
+
+class ClaudeRunner(_SubprocessRunner):
+    provider = "claude"
 
     def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
         cfg = self.cfg
-        model = self.model_override or cfg.claude_model
-        max_turns = (
-            self.max_turns_override
-            if self.max_turns_override is not None
-            else cfg.claude_max_turns
-        )
         cmd = [
             "claude", "-p", prompt, "--output-format", "json",
-            "--max-turns", str(max_turns),
+            "--max-turns", str(self.max_turns),
         ]
         if cfg.claude_strict_mcp:
             cmd.append("--strict-mcp-config")
@@ -164,11 +259,136 @@ class ClaudeRunner:
             for gate_command in (cfg.test_cmd, cfg.docs_cmd, cfg.custom_script):
                 if gate_command.strip():
                     cmd.extend(["--allowedTools", f"Bash({gate_command.strip()}:*)"])
-        if model:
-            cmd.extend(["--model", model])
+        if self.model:
+            cmd.extend(["--model", self.model])
+        for extra in getattr(cfg, "runner_extra_args", []):
+            cmd.append(extra)
         if resume_session:
             cmd.extend(["--resume", resume_session])
         return cmd
+
+    def _parse_output(self, stdout: str) -> RunnerResult:
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "claude returned non-JSON output: "
+                f"stdout={stdout[-1000:]!r}"
+            ) from exc
+        return RunnerResult(
+            payload.get("session_id"),
+            str(payload.get("result", "")).strip(),
+            _as_float(payload.get("total_cost_usd")),
+            _as_int(payload.get("num_turns")),
+            self.provider,
+        )
+
+
+class CodexRunner(_SubprocessRunner):
+    provider = "codex"
+
+    def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
+        sandbox = "read-only" if self.read_only else "workspace-write"
+        cmd = ["codex", "exec", "--json", "--sandbox", sandbox]
+        if self.model:
+            cmd.extend(["--model", self.model])
+        cmd.extend(getattr(self.cfg, "runner_extra_args", []))
+        if resume_session:
+            cmd.extend(["resume", resume_session])
+        cmd.append(prompt)
+        return cmd
+
+    def _parse_output(self, stdout: str) -> RunnerResult:
+        events = _json_events(stdout)
+        if not events:
+            raise RuntimeError(f"codex returned no JSON events: {stdout[-1000:]!r}")
+        session_id: str | None = None
+        summary = ""
+        turns = 0
+        cost = 0.0
+        for event in events:
+            kind = str(event.get("type") or "")
+            if kind == "thread.started":
+                session_id = str(event.get("thread_id") or "") or session_id
+            elif kind == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message":
+                    summary = str(item.get("text") or "").strip()
+            elif kind == "turn.completed":
+                turns += 1
+                cost += _cost_from_usage(event.get("usage"))
+        if not summary:
+            raise RuntimeError(f"codex returned no agent_message event: {stdout[-1000:]!r}")
+        return RunnerResult(session_id, summary, cost, turns, self.provider)
+
+
+class GeminiRunner(_SubprocessRunner):
+    provider = "gemini"
+
+    def _build_command(self, prompt: str, resume_session: str | None) -> list[str]:
+        cmd = ["gemini", "-p", prompt, "--output-format", "stream-json"]
+        if self.model:
+            cmd.extend(["--model", self.model])
+        # Read-only planning/triage leaves the approval mode untouched so the CLI
+        # cannot auto-apply edits; repair mode opts into automatic edit approval.
+        if not self.read_only:
+            cmd.extend(["--approval-mode", "auto_edit"])
+        cmd.extend(getattr(self.cfg, "runner_extra_args", []))
+        if resume_session:
+            cmd.extend(["--resume", resume_session])
+        return cmd
+
+    def _parse_output(self, stdout: str) -> RunnerResult:
+        events = _json_events(stdout)
+        if not events:
+            raise RuntimeError(f"gemini returned no JSON events: {stdout[-1000:]!r}")
+        session_id: str | None = None
+        summary = ""
+        turns = 0
+        cost = 0.0
+        for event in events:
+            kind = str(event.get("type") or "")
+            if kind == "init":
+                session_id = str(event.get("session_id") or "") or session_id
+            elif kind in ("message", "response"):
+                role = str(event.get("role") or "assistant")
+                if role == "assistant" and event.get("content"):
+                    summary = str(event.get("content") or "").strip()
+                elif kind == "response" and event.get("text"):
+                    summary = str(event.get("text") or "").strip()
+            elif kind == "result":
+                session_id = str(event.get("session_id") or "") or session_id
+                stats = event.get("stats")
+                if isinstance(stats, dict):
+                    cost = _cost_from_usage(stats)
+                    turns = _as_int(stats.get("num_turns") or stats.get("turns"))
+        if not summary:
+            raise RuntimeError(f"gemini returned no assistant message: {stdout[-1000:]!r}")
+        return RunnerResult(session_id, summary, cost, turns, self.provider)
+
+
+RUNNER_REGISTRY: dict[str, Type[AgentRunner]] = {}
+RUNNER_BINARIES = {"claude": "claude", "codex": "codex", "gemini": "gemini"}
+
+
+def register_runner(name: str, cls: Type[AgentRunner]) -> None:
+    """Register an adapter class under a normalized provider name."""
+    RUNNER_REGISTRY[str(name).strip().lower()] = cls
+
+
+def runner_binary(provider: str) -> str:
+    """CLI executable name for ``claimd doctor`` and error messages."""
+    normalized = str(provider or "").strip().lower()
+    return RUNNER_BINARIES.get(normalized, normalized)
+
+
+def available_providers() -> tuple[str, ...]:
+    return tuple(RUNNER_REGISTRY)
+
+
+register_runner("claude", ClaudeRunner)
+register_runner("codex", CodexRunner)
+register_runner("gemini", GeminiRunner)
 
 
 def create_runner(
@@ -176,15 +396,18 @@ def create_runner(
     read_only: bool = False,
     model_override: str = "",
     max_turns_override: int | None = None,
+    provider_override: str = "",
 ) -> AgentRunner:
-    if cfg.runner_provider == "claude":
-        return ClaudeRunner(
-            cfg,
-            read_only=read_only,
-            model_override=model_override,
-            max_turns_override=max_turns_override,
+    provider = (provider_override or cfg.runner_provider or "claude").strip().lower()
+    cls = RUNNER_REGISTRY.get(provider)
+    if cls is None:
+        raise ValueError(
+            f"Unsupported runner provider {provider!r}; "
+            f"available: {', '.join(sorted(RUNNER_REGISTRY))}"
         )
-    raise ValueError(
-        f"Unsupported runner provider {cfg.runner_provider!r}; "
-        "claimd ships Claude Code, with codex/opencode/custom reserved for adapters"
+    return cls(
+        cfg,
+        read_only=read_only,
+        model_override=model_override,
+        max_turns_override=max_turns_override,
     )

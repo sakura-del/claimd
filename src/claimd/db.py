@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS issue_tasks (
     status              TEXT NOT NULL,          -- CLAIMED | WARNED | PR_OPENED | NEEDS_DECISION | RELEASED | CLOSED
     epoch               INTEGER NOT NULL DEFAULT 1,
     worker_pgid         INTEGER,                -- 独立进程组 ID，用于强杀整棵子进程树
-    session_id          TEXT,                   -- Claude Code session_id
+    session_id          TEXT,                   -- 编码代理原生 session_id
+    session_provider    TEXT,                   -- 写入 session_id 的后端（claude/codex/gemini/...）
     worktree_path       TEXT NOT NULL,
     branch_name         TEXT NOT NULL,
     pr_number           INTEGER,
@@ -74,6 +75,7 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(issue_tasks)").fetchall()}
     migrations = {
         "worker_slot": "ALTER TABLE issue_tasks ADD COLUMN worker_slot INTEGER DEFAULT 0",
+        "session_provider": "ALTER TABLE issue_tasks ADD COLUMN session_provider TEXT",
         "total_cost_usd": (
             "ALTER TABLE issue_tasks ADD COLUMN total_cost_usd REAL NOT NULL DEFAULT 0.0"
         ),
@@ -243,16 +245,17 @@ class TaskStore:
             self.conn.execute(
                 """
                 INSERT INTO issue_tasks (
-                    issue_number, status, epoch, worker_pgid, session_id,
+                    issue_number, status, epoch, worker_pgid, session_id, session_provider,
                     worktree_path, branch_name, pr_number, last_handled_sha,
                     green_notified_sha, fix_rounds, allow_flags,
                     claimed_at, warned_at, needs_decision_at, lease_until, takeover_at, updated_at
-                ) VALUES (?, 'CLAIMED', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, ?, NULL, ?)
+                ) VALUES (?, 'CLAIMED', ?, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, ?, NULL, ?)
                 ON CONFLICT(issue_number) DO UPDATE SET
                     status = 'CLAIMED',
                     epoch = excluded.epoch,
                     worker_pgid = NULL,
                     session_id = NULL,
+                    session_provider = NULL,
                     worktree_path = excluded.worktree_path,
                     branch_name = excluded.branch_name,
                     pr_number = NULL,
