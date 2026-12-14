@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Callable, TextIO
 
 from . import __version__
 from .config import Config, load_config
@@ -46,6 +48,9 @@ max_pr_fix_rounds = 3
 max_failed_attempts = 3
 failure_window_hours = 6
 log_retention_days = 14
+log_file = ""  # Optional rotating daemon log file (e.g. ".claimd/logs/daemon.log").
+log_max_bytes = 10485760  # 10 MiB per rotated daemon log file.
+log_backup_count = 5  # Rotated daemon log backups to retain.
 
 [claude]
 timeout_sec = 5100
@@ -479,23 +484,29 @@ def command_status(args: argparse.Namespace) -> int:
 
 
 def command_run(args: argparse.Namespace) -> int:
-    from .daemon import run_tick
+    from .daemon import close_managed_log_handlers, configure_logging, run_tick
 
     cfg = load_config(args.repo)
     cfg.ensure_dirs()
+    configure_logging(cfg)
     store = TaskStore(cfg.db_path)
-    run_tick(cfg, store, dry_run=args.dry_run)
-    return 0
+    try:
+        run_tick(cfg, store, dry_run=args.dry_run)
+        return 0
+    finally:
+        store.close()
+        close_managed_log_handlers()
 
 
 def command_daemon(args: argparse.Namespace) -> int:
-    from .daemon import log, run_tick
+    from .daemon import close_managed_log_handlers, configure_logging, log, run_tick
 
     if getattr(args, "multi", False):
         return _run_multi_daemon(args)
 
     cfg = load_config(args.repo)
     cfg.ensure_dirs()
+    configure_logging(cfg)
     store = TaskStore(cfg.db_path)
     stopped = threading.Event()
 
@@ -505,24 +516,32 @@ def command_daemon(args: argparse.Namespace) -> int:
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, request_stop)
-    log.info("claimd daemon started (repo=%s, poll=%ss)", cfg.repo_root, cfg.poll_interval_sec)
-    while not stopped.is_set():
-        try:
-            run_tick(cfg, store)
-        except Exception as exc:
-            log.exception("Tick failed; retrying next cycle: %s", exc)
-        stopped.wait(cfg.poll_interval_sec)
-    return 0
+    try:
+        log.info("claimd daemon started (repo=%s, poll=%ss)", cfg.repo_root, cfg.poll_interval_sec)
+        while not stopped.is_set():
+            try:
+                run_tick(cfg, store)
+            except Exception as exc:
+                log.exception("Tick failed; retrying next cycle: %s", exc)
+            stopped.wait(cfg.poll_interval_sec)
+        return 0
+    finally:
+        store.close()
+        close_managed_log_handlers()
 
 
 def _run_multi_daemon(args: argparse.Namespace) -> int:
-    from .daemon import log
+    from .daemon import close_managed_log_handlers, configure_logging, log
 
     try:
         supervisor = MultiRepoDaemon(load_multi_config(getattr(args, "manifest", None)))
     except MultiRepoError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 2
+    for repo_cfg, _store in supervisor._repos:
+        if getattr(repo_cfg, "log_file", None) is not None:
+            configure_logging(repo_cfg)  # type: ignore[arg-type]
+            break
     stopped = threading.Event()
 
     def request_stop(signum: int, _frame: object) -> None:
@@ -535,6 +554,7 @@ def _run_multi_daemon(args: argparse.Namespace) -> int:
         supervisor.run_forever(stopped)
     finally:
         supervisor.close()
+        close_managed_log_handlers()
     return 0
 
 
@@ -665,6 +685,206 @@ def command_triage(args: argparse.Namespace) -> int:
         store.close()
 
 
+_ISSUE_EPOCH_RE = re.compile(r"^issue-\d+-e(\d+)-")
+
+
+def _issue_log_sort_key(path: Path) -> tuple[int, int, str]:
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    match = _ISSUE_EPOCH_RE.match(path.name)
+    epoch = int(match.group(1)) if match else 0
+    return (mtime_ns, epoch, path.name)
+
+
+def _find_latest_issue_log(logs_dir: Path, issue_num: int) -> Path | None:
+    if not logs_dir.is_dir():
+        return None
+    matches = [p for p in logs_dir.glob(f"issue-{issue_num}-*.log") if p.is_file()]
+    if not matches:
+        return None
+    return max(matches, key=_issue_log_sort_key)
+
+
+def _read_tail_lines(path: Path, tail: int) -> tuple[list[str], int]:
+    """Return the last ``tail`` lines (with LF endings) and EOF byte offset."""
+    with path.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        if tail <= 0 or file_size == 0:
+            return [], file_size
+        chunk_size = 8192
+        pos = file_size
+        chunks: list[bytes] = []
+        newline_count = 0
+        while pos > 0 and newline_count <= tail:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            fh.seek(pos)
+            data = fh.read(read_len)
+            chunks.append(data)
+            newline_count += data.count(b"\n")
+        buf = b"".join(reversed(chunks))
+    text = buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    lines = text.splitlines(keepends=True)
+    return lines[-tail:], file_size
+
+
+def _file_identity(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size)
+
+
+def _read_bytes_from(path: Path, offset: int) -> tuple[bytes, int]:
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+            return data, fh.tell()
+    except OSError:
+        return b"", offset
+
+
+def _stream_logs(
+    resolve_path: Callable[[], Path | None],
+    *,
+    tail: int,
+    follow: bool,
+    out: TextIO | None = None,
+    poll_interval: float = 0.25,
+    stop_event: threading.Event | None = None,
+) -> int:
+    stream = sys.stdout if out is None else out
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    current_path = resolve_path()
+    offset = 0
+    last_id: tuple[int, int, int] | None = None
+
+    def _emit(chunk: bytes) -> None:
+        if not chunk:
+            return
+        text = decoder.decode(chunk).replace("\r\n", "\n")
+        if text:
+            stream.write(text)
+            stream.flush()
+
+    def _wait() -> bool:
+        if stop_event is not None:
+            return not stop_event.wait(poll_interval)
+        time.sleep(poll_interval)
+        return True
+
+    def _poll_once() -> None:
+        nonlocal current_path, offset, last_id
+        if current_path is None:
+            candidate = resolve_path()
+            if candidate is not None and candidate.is_file():
+                current_path = candidate
+                offset = 0
+                last_id = None
+                decoder.reset()
+            else:
+                return
+        latest = resolve_path()
+        if latest is not None and latest != current_path and latest.is_file():
+            data, offset = _read_bytes_from(current_path, offset)
+            _emit(data)
+            current_path = latest
+            offset = 0
+            last_id = None
+            decoder.reset()
+        ident = _file_identity(current_path)
+        if ident is None:
+            return
+        dev, ino, size = ident
+        rotated = (
+            last_id is not None
+            and ino != 0
+            and (dev, ino) != (last_id[0], last_id[1])
+        )
+        truncated = size < offset
+        if rotated or truncated:
+            offset = 0
+            decoder.reset()
+        if size > offset:
+            data, offset = _read_bytes_from(current_path, offset)
+            _emit(data)
+        last_id = ident
+
+    if current_path is not None and current_path.is_file():
+        lines, offset = _read_tail_lines(current_path, tail)
+        if lines:
+            stream.write("".join(lines))
+            stream.flush()
+        last_id = _file_identity(current_path)
+    elif not follow:
+        return 1
+    else:
+        current_path = None
+
+    if not follow:
+        return 0
+
+    try:
+        while True:
+            _poll_once()
+            if stop_event is not None and stop_event.is_set():
+                break
+            if not _wait():
+                _poll_once()
+                break
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def command_logs(args: argparse.Namespace) -> int:
+    if args.tail < 0:
+        print("[FAIL] --tail must be >= 0", file=sys.stderr)
+        return 2
+    if args.issue is not None and args.issue <= 0:
+        print("[FAIL] --issue must be a positive integer", file=sys.stderr)
+        return 2
+
+    cfg = load_config(args.repo)
+    if args.issue is not None:
+        issue_num = args.issue
+        resolve_path: Callable[[], Path | None] = lambda: _find_latest_issue_log(
+            cfg.logs_dir, issue_num
+        )
+        missing_msg = f"[FAIL] No worker logs found for issue #{issue_num} in {cfg.logs_dir}"
+    else:
+        if cfg.log_file is None:
+            hint = (
+                f"Set [daemon].log_file in {cfg.repo_root / '.claimd.toml'} "
+                "(or CLAIMD_LOG_FILE), or pass --issue <N> to inspect worker logs."
+            )
+            if sys.platform.startswith("linux"):
+                slug = cfg.repo_root.name
+                hint += f" For systemd logs, run: journalctl --user -u claimd-{slug}.service -f"
+            print(f"[FAIL] Daemon log_file is not configured. {hint}", file=sys.stderr)
+            return 1
+        daemon_log = cfg.log_file
+        resolve_path = lambda: daemon_log
+        missing_msg = f"[FAIL] Daemon log file does not exist yet: {daemon_log}"
+
+    target = resolve_path()
+    if (target is None or not target.is_file()) and not args.follow:
+        print(missing_msg, file=sys.stderr)
+        return 1
+
+    return _stream_logs(
+        resolve_path,
+        tail=args.tail,
+        follow=args.follow,
+        out=sys.stdout,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="claimd", description="Deterministic, human-safe GitHub Issue-to-PR daemon")
     parser.add_argument("--version", action="version", version=f"claimd {__version__}")
@@ -704,6 +924,12 @@ def build_parser() -> argparse.ArgumentParser:
     triage.add_argument("--force", action="store_true", help="re-triage even if this head SHA was reviewed")
     triage.add_argument("--dry-run", action="store_true", help="print the plan without calling the model")
     triage.set_defaults(handler=command_triage)
+
+    logs = sub.add_parser("logs", help="view daemon or per-issue worker logs")
+    logs.add_argument("--issue", type=int, default=None, help="show worker log for a specific issue number")
+    logs.add_argument("--tail", "-n", type=int, default=100, help="number of trailing lines to show (default: 100)")
+    logs.add_argument("--follow", "-f", action="store_true", help="stream new log lines as they are appended")
+    logs.set_defaults(handler=command_logs)
     return parser
 
 

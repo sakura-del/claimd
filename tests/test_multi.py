@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -145,7 +146,8 @@ class MultiDaemonTests(unittest.TestCase):
     def test_tick_calls_every_repo_and_isolates_failures(self) -> None:
         from claimd.multi import MultiRepoDaemon
 
-        with tempfile.TemporaryDirectory() as tmp:
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CLAIMD_")}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clean_env, clear=True):
             root = Path(tmp)
             a = _make_repo(root, "repo-a")
             b = _make_repo(root, "repo-b")
@@ -174,6 +176,13 @@ class MultiDaemonTests(unittest.TestCase):
 
 
 class StatusAllTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate from CLAIMD_* variables exported by an outer claimd runner.
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CLAIMD_")}
+        self._env_patch = patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
     def test_status_all_json_aggregates_repos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

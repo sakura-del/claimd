@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
@@ -38,11 +39,48 @@ from .gh_client import (
 from .triage import is_internal_pr, run_pr_triage
 from .worker import build_headless_env, cleanup_worktree, run_cmd
 
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+_MANAGED_HANDLER_ATTR = "_claimd_rotating_handler"
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
+    format=LOG_FORMAT,
 )
 log = logging.getLogger("claimd.l0")
+
+
+def close_managed_log_handlers(logger: logging.Logger | None = None) -> None:
+    """Detach and close any RotatingFileHandler previously installed by claimd."""
+    target = logger or log
+    for handler in list(target.handlers):
+        if getattr(handler, _MANAGED_HANDLER_ATTR, False):
+            target.removeHandler(handler)
+            try:
+                handler.flush()
+            finally:
+                handler.close()
+
+
+def configure_logging(
+    cfg: Config, logger: logging.Logger | None = None
+) -> RotatingFileHandler | None:
+    """Attach an optional rotating file handler while keeping stderr output intact."""
+    target = logger or log
+    close_managed_log_handlers(target)
+    if cfg.log_file is None:
+        return None
+    cfg.log_file.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        cfg.log_file,
+        maxBytes=cfg.log_max_bytes,
+        backupCount=cfg.log_backup_count,
+        encoding="utf-8",
+    )
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    setattr(handler, _MANAGED_HANDLER_ATTR, True)
+    target.addHandler(handler)
+    return handler
 
 
 def prepare_fresh_worktree(
@@ -236,7 +274,10 @@ def pause_for_human_takeover(
 def scan_housekeeping(cfg: Config, dry_run: bool = False) -> None:
     """清理过期日志并修剪失效 Worktree 元数据；Dry-Run 不做任何写操作。"""
     cutoff = time.time() - cfg.log_retention_days * 86400
+    active_log_file = cfg.log_file.resolve() if cfg.log_file is not None else None
     for path in cfg.logs_dir.glob("*.log"):
+        if active_log_file is not None and path.resolve() == active_log_file:
+            continue
         try:
             expired = path.is_file() and path.stat().st_mtime < cutoff
         except OSError:
@@ -842,25 +883,30 @@ def main() -> None:
 
     cfg = load_config()
     cfg.ensure_dirs()
+    configure_logging(cfg)
     store = TaskStore(cfg.db_path)
 
-    if args.init_labels:
-        ensure_labels(cfg.repo_root)
-        log.info("GitHub labels initialized.")
-        if args.once and not args.dry_run:
+    try:
+        if args.init_labels:
+            ensure_labels(cfg.repo_root)
+            log.info("GitHub labels initialized.")
+            if args.once and not args.dry_run:
+                return
+
+        if args.once:
+            run_tick(cfg, store, dry_run=args.dry_run)
             return
 
-    if args.once:
-        run_tick(cfg, store, dry_run=args.dry_run)
-        return
-
-    log.info("L0 Daemon started (repo=%s, poll=%ds, max_workers=%d)", cfg.repo_root, cfg.poll_interval_sec, cfg.max_concurrent_workers)
-    while True:
-        try:
-            run_tick(cfg, store, dry_run=args.dry_run)
-        except Exception as exc:
-            log.exception("Tick error (will retry next cycle): %s", exc)
-        time.sleep(cfg.poll_interval_sec)
+        log.info("L0 Daemon started (repo=%s, poll=%ds, max_workers=%d)", cfg.repo_root, cfg.poll_interval_sec, cfg.max_concurrent_workers)
+        while True:
+            try:
+                run_tick(cfg, store, dry_run=args.dry_run)
+            except Exception as exc:
+                log.exception("Tick error (will retry next cycle): %s", exc)
+            time.sleep(cfg.poll_interval_sec)
+    finally:
+        store.close()
+        close_managed_log_handlers()
 
 
 if __name__ == "__main__":
