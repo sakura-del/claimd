@@ -83,7 +83,7 @@ pipx install claimd
 python -m pip install -e .
 ```
 
-宿主机需要 Python 3.11+、`git`、已登录的 GitHub CLI（`gh auth login`）和 Claude Code（`claude`）。`claimd` 自身不会下载任何 Python 运行时依赖。
+宿主机需要 Python 3.11+、`git`、已登录的 GitHub CLI（`gh auth login`），以及一个在 PATH 中的编码代理 CLI：`claude`（默认）、`codex` 或 `gemini`。`claimd` 自身不会下载任何 Python 运行时依赖。
 
 ### 初始化目标仓库
 
@@ -185,7 +185,7 @@ USER claimd
 
 ## 配置说明
 
-`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。成本护栏在 `[daemon]`：`max_cost_per_issue_usd` 与 `max_daily_cost_usd`（0 = 不限）；`claimd status` 展示每个任务的 `total_cost_usd` / `total_turns`，以及 daemon 的 24h `daily_cost_usd`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
+`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[triage]`、`[gates]`、`[paths]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。成本护栏在 `[daemon]`：`max_cost_per_issue_usd` 与 `max_daily_cost_usd`（0 = 不限）；`claimd status` 展示每个任务的 `total_cost_usd` / `total_turns`，以及 daemon 的 24h `daily_cost_usd`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
 
 ## 多仓库编排
 
@@ -228,15 +228,19 @@ claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...
 
 恢复挂起 Issue：回复拍板结论、添加必要的 `allow:*`、移除 `status:needs-decision`。任何自动状态流转都不会 Merge PR。
 
-## AgentRunner 扩展接口
+## Runner 适配器
 
-默认 Runner 是 Claude Code。[`src/claimd/runners.py`](./src/claimd/runners.py) 定义零依赖小接口：
+[`src/claimd/runners.py`](./src/claimd/runners.py) 内置零依赖注册表，提供三个后端 —— Claude Code（`claude`，默认）、OpenAI Codex CLI（`codex`）、Google Gemini CLI（`gemini`）——共用同一接口：
 
 ```python
-invoke(worktree, prompt, resume_session, env) -> RunnerResult(session_id, summary)
+invoke(worktree, prompt, resume_session, env) -> RunnerResult(
+    session_id, summary, cost_usd, num_turns, provider
+)
 ```
 
-可显式设置 `[runner] provider = "claude"`。`codex`、`opencode` 和 `custom` 是预留给社区适配器的 provider 名，未实现时会明确报错，不会静默换用其他工具。
+通过 `[runner].provider` 选择后端；`model`、`timeout_sec`、`max_turns`、`extra_args` 覆盖旧 `[claude]` 值（空 / `0` 回退）。只读通道（`mode:plan` 与 `[triage]`）使用各 CLI 自己的只读模式：Claude 仅给 `READ_ONLY_TOOLS`，Codex 用 `--sandbox read-only`，Gemini 不传自动编辑授权；Worker 写代码时分别使用 `workspace-write` / `auto_edit`。
+
+会话按后端隔离：`issue_tasks` 持久化 `(session_provider, session_id)`，切换后端时绝不把旧 CLI 的 session id 传给新后端 —— 原生 resume 停用一次，改为从 `.claimd-handoff.md` 接力上下文。这样避免了跨 CLI 会话静默串号。社区适配器可调用 `register_runner(name, cls)` 注册；`create_runner(..., provider_override=...)` 也让 `[triage].provider` 能用不同后端做交叉评审。
 
 ## PyPI 免密钥发布
 

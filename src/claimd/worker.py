@@ -12,7 +12,7 @@ from typing import Iterable
 from .config import Config, load_config
 from .db import TaskStore
 from .gates import run_quality_and_escalation_gates
-from .runners import create_runner
+from .runners import create_runner, resolve_resume_session
 from .gh_client import (
     extract_allow_flags,
     format_maintainer_cc,
@@ -362,7 +362,9 @@ def run_gate_with_retries(
                 last_summary,
             )
         if session_id and store.verify_epoch(issue_num, epoch):
-            store.update_fields(issue_num, session_id=session_id)
+            store.update_fields(
+                issue_num, session_id=session_id, session_provider=cfg.runner_provider
+            )
         if last_summary.lstrip().startswith(("NEEDS_DECISION:", "RELEASED:")):
             return 42 if last_summary.lstrip().startswith("NEEDS_DECISION:") else 99, last_summary, session_id, last_summary
         commit_working_tree_if_dirty(
@@ -455,6 +457,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
     wt_path = Path(task["worktree_path"])
     branch = task["branch_name"]
     session_id: str | None = task["session_id"]
+    session_provider = str(task.get("session_provider") or "").strip().lower()
     initial_remote_sha = get_remote_branch_sha(wt_path, branch)
     worker_slot = int(task.get("worker_slot") or 0)
     headless_env = build_headless_env(cfg, worker_slot)
@@ -580,6 +583,14 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                     "请基于现有代码继续完成修复并确保测试通过。"
                     f"{remote_note}"
                 )
+            session_id, prompt, switched = resolve_resume_session(
+                wt_path, prompt, session_id, session_provider, cfg.runner_provider
+            )
+            if switched:
+                _wlog(
+                    f"backend switched {session_provider or 'claude'} -> "
+                    f"{cfg.runner_provider}; native resume skipped, handoff injected"
+                )
             session_id, summary, usage_cost, usage_turns = invoke_claude(
                 cfg, wt_path, prompt, resume_session=session_id, headless_env=headless_env
             )
@@ -593,6 +604,14 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 f"{feedback_text[:12000]}"
                 f"{remote_note}"
             )
+            session_id, prompt, switched = resolve_resume_session(
+                wt_path, prompt, session_id, session_provider, cfg.runner_provider
+            )
+            if switched:
+                _wlog(
+                    f"backend switched {session_provider or 'claude'} -> "
+                    f"{cfg.runner_provider}; native resume skipped, handoff injected"
+                )
             session_id, summary, usage_cost, usage_turns = invoke_claude(
                 cfg, wt_path, prompt, resume_session=session_id, headless_env=headless_env
             )
@@ -639,7 +658,9 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
         if not store.verify_epoch(issue_num, epoch):
             return
         if session_id:
-            store.update_fields(issue_num, session_id=session_id)
+            store.update_fields(
+                issue_num, session_id=session_id, session_provider=cfg.runner_provider
+            )
 
         # 检查显式放弃或升级协议头（取首个非空行，容忍前导空白/空行）
         first_line = next((ln.strip() for ln in summary.splitlines() if ln.strip()), "")

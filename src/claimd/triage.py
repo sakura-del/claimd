@@ -219,6 +219,7 @@ def run_pr_triage(
         read_only=True,
         model_override=cfg.triage_model,
         max_turns_override=cfg.triage_max_turns,
+        provider_override=cfg.effective_triage_provider,
     )
     result = runner.invoke(cfg.repo_root, prompt, None, build_headless_env(cfg, 0))
     cost_usd = float(getattr(result, "cost_usd", 0.0) or 0.0)
