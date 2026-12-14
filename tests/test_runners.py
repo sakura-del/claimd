@@ -12,11 +12,12 @@ from claimd import cli
 from claimd.config import Config, load_config
 from claimd.db import TaskStore
 from claimd.runners import (
+    AntigravityRunner,
     CodexRunner,
-    GeminiRunner,
     RunnerResult,
     available_providers,
     create_runner,
+    normalize_provider,
     register_runner,
     resolve_resume_session,
     runner_binary,
@@ -139,8 +140,15 @@ class CrossBackendSwitchContractTests(unittest.TestCase):
             self.assertEqual(prompt3.count("round 1 summary"), 0)
 
     def test_registry_exposes_builtin_and_custom_providers(self) -> None:
-        self.assertTrue({"claude", "codex", "gemini"}.issubset(set(available_providers())))
+        self.assertTrue({"claude", "codex", "antigravity"}.issubset(set(available_providers())))
         self.assertEqual(runner_binary("codex"), "codex")
+        self.assertEqual(runner_binary("antigravity"), "agy")
+
+    def test_deprecated_gemini_provider_resolves_to_antigravity(self) -> None:
+        self.assertEqual(normalize_provider("gemini"), "antigravity")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), runner_provider="gemini")
+            self.assertIsInstance(create_runner(cfg), AntigravityRunner)
 
 
 class CodexRunnerTests(unittest.TestCase):
@@ -182,40 +190,74 @@ class CodexRunnerTests(unittest.TestCase):
             CodexRunner(_cfg(Path(".")))._parse_output(stdout)
 
 
-class GeminiRunnerTests(unittest.TestCase):
-    def test_command_approval_modes(self) -> None:
+class AntigravityRunnerTests(unittest.TestCase):
+    def test_command_read_only_and_write_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(Path(tmp))
-            read_only = GeminiRunner(cfg, read_only=True)._build_command("plan", None)
-            self.assertEqual(read_only[:5], ["gemini", "-p", "plan", "--output-format", "stream-json"])
-            self.assertNotIn("--approval-mode", read_only)
-            write = GeminiRunner(cfg)._build_command("fix", None)
-            self.assertIn("--approval-mode", write)
-            self.assertIn("auto_edit", write)
+            read_only = AntigravityRunner(cfg, read_only=True)._build_command("plan", None)
+            self.assertEqual(read_only[:5], ["agy", "-p", "plan", "--output-format", "stream-json"])
+            self.assertIn("--mode", read_only)
+            self.assertEqual(read_only[read_only.index("--mode") + 1], "plan")
+            self.assertNotIn("--dangerously-skip-permissions", read_only)
+            write = AntigravityRunner(cfg)._build_command("fix", None)
+            self.assertIn("--dangerously-skip-permissions", write)
+            self.assertNotIn("--mode", write)
 
-    def test_resume_flag(self) -> None:
-        cmd = GeminiRunner(_cfg(Path(".")))._build_command("fix", "g-1")
-        self.assertIn("--resume", cmd)
-        self.assertIn("g-1", cmd)
+    def test_model_and_resume_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(Path(tmp), runner_model="gemini-4-hydrogen-high")
+            cmd = AntigravityRunner(cfg)._build_command("fix", "conv-1")
+            self.assertIn("--model", cmd)
+            self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-hydrogen-high")
+            self.assertEqual(cmd[-2:], ["--conversation", "conv-1"])
 
-    def test_parse_events(self) -> None:
+    def test_parse_stream_events_uses_result_response(self) -> None:
         stdout = "\n".join([
-            json.dumps({"type": "init", "session_id": "g-1"}),
-            json.dumps({"type": "message", "role": "assistant", "content": "done"}),
-            json.dumps({"type": "result",
-                        "stats": {"num_turns": 3, "total_cost_usd": 0.12}}),
+            json.dumps({"event": "init", "conversation_id": "conv-1",
+                        "init": {"cwd": "/tmp", "tools": [], "permission_mode": "request-review"}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": "conv-1", "step_index": 2, "state": "ACTIVE",
+                "step_type": "agent_response", "text_delta": "Hel"}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": "conv-1", "step_index": 2, "state": "DONE",
+                "step_type": "agent_response", "text_delta": "lo\n"}}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "conv-1", "status": "SUCCESS", "response": "Hello\n",
+                "duration_seconds": 1.2, "num_turns": 1,
+                "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}}}),
         ])
-        result = GeminiRunner(_cfg(Path(".")))._parse_output(stdout)
-        self.assertEqual(result.session_id, "g-1")
-        self.assertEqual(result.summary, "done")
-        self.assertEqual(result.num_turns, 3)
-        self.assertAlmostEqual(result.cost_usd, 0.12)
-        self.assertEqual(result.provider, "gemini")
+        result = AntigravityRunner(_cfg(Path(".")))._parse_output(stdout)
+        self.assertEqual(result.session_id, "conv-1")
+        self.assertEqual(result.summary, "Hello")
+        self.assertEqual(result.num_turns, 1)
+        self.assertEqual(result.cost_usd, 0.0)
+        self.assertEqual(result.provider, "antigravity")
 
-    def test_single_json_object_is_accepted(self) -> None:
-        stdout = json.dumps({"init": {"session_id": "x"}})  # not an event; must error
+    def test_parse_concatenates_deltas_when_result_text_is_empty(self) -> None:
+        stdout = "\n".join([
+            json.dumps({"event": "step_update", "step_update": {
+                "step_type": "agent_response", "text_delta": "par"}}),
+            json.dumps({"event": "step_update", "step_update": {
+                "step_type": "agent_response", "text_delta": "tial"}}),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "conv-2", "status": "SUCCESS", "response": ""}}),
+        ])
+        result = AntigravityRunner(_cfg(Path(".")))._parse_output(stdout)
+        self.assertEqual(result.summary, "partial")
+        self.assertEqual(result.session_id, "conv-2")
+
+    def test_parse_error_status_raises(self) -> None:
+        stdout = json.dumps({"event": "result", "result": {
+            "conversation_id": "", "status": "ERROR", "response": "",
+            "error": "authentication required"}})
+        with self.assertRaises(RuntimeError) as ctx:
+            AntigravityRunner(_cfg(Path(".")))._parse_output(stdout)
+        self.assertIn("authentication required", str(ctx.exception))
+
+    def test_missing_result_event_is_an_error(self) -> None:
+        stdout = json.dumps({"event": "init", "conversation_id": "conv-1"})
         with self.assertRaises(RuntimeError):
-            GeminiRunner(_cfg(Path(".")))._parse_output(stdout)
+            AntigravityRunner(_cfg(Path(".")))._parse_output(stdout)
 
 
 class SessionProviderMigrationTests(unittest.TestCase):
@@ -283,7 +325,7 @@ class RunnerConfigTests(unittest.TestCase):
                 '[claude]\nmodel = "legacy"\ntimeout_sec = 120\nmax_turns = 33\n'
                 '[runner]\nprovider = "codex"\nmodel = "gpt-5"\ntimeout_sec = 60\n'
                 'max_turns = 10\nextra_args = ["--quiet"]\n'
-                '[triage]\nprovider = "gemini"\n',
+                '[triage]\nprovider = "antigravity"\n',
                 encoding="utf-8",
             )
             cfg = load_config(root, env={})
@@ -292,10 +334,10 @@ class RunnerConfigTests(unittest.TestCase):
             self.assertEqual(cfg.effective_runner_timeout_sec, 60)
             self.assertEqual(cfg.effective_runner_max_turns, 10)
             self.assertEqual(cfg.runner_extra_args, ["--quiet"])
-            self.assertEqual(cfg.effective_triage_provider, "gemini")
+            self.assertEqual(cfg.effective_triage_provider, "antigravity")
 
-            env_cfg = load_config(root, env={"CLAIMD_RUNNER_PROVIDER": "GEMINI"})
-            self.assertEqual(env_cfg.runner_provider, "gemini")
+            env_cfg = load_config(root, env={"CLAIMD_RUNNER_PROVIDER": "ANTIGRAVITY"})
+            self.assertEqual(env_cfg.runner_provider, "antigravity")
 
 
 class TriageProviderTests(unittest.TestCase):

@@ -83,7 +83,7 @@ pipx install claimd
 python -m pip install -e .
 ```
 
-宿主机需要 Python 3.11+、`git`、已登录的 GitHub CLI（`gh auth login`），以及一个在 PATH 中的编码代理 CLI：`claude`（默认）、`codex` 或 `gemini`。`claimd` 自身不会下载任何 Python 运行时依赖。
+宿主机需要 Python 3.11+、`git`、已登录的 GitHub CLI（`gh auth login`），以及一个在 PATH 中的编码代理 CLI：`claude`（默认）、`codex` 或 `agy`（Google Antigravity CLI；已停用的 `gemini` provider 名会自动映射到它）。`claimd` 自身不会下载任何 Python 运行时依赖。
 
 ### 初始化目标仓库
 
@@ -230,7 +230,7 @@ claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...
 
 ## Runner 适配器
 
-[`src/claimd/runners.py`](./src/claimd/runners.py) 内置零依赖注册表，提供三个后端 —— Claude Code（`claude`，默认）、OpenAI Codex CLI（`codex`）、Google Gemini CLI（`gemini`）——共用同一接口：
+[`src/claimd/runners.py`](./src/claimd/runners.py) 内置零依赖注册表，提供三个后端 —— Claude Code（`claude`，默认）、OpenAI Codex CLI（`codex`）、Google Antigravity CLI（`agy`；旧 `gemini` provider 名自动映射到它）——共用同一接口：
 
 ```python
 invoke(worktree, prompt, resume_session, env) -> RunnerResult(
@@ -238,7 +238,7 @@ invoke(worktree, prompt, resume_session, env) -> RunnerResult(
 )
 ```
 
-通过 `[runner].provider` 选择后端；`model`、`timeout_sec`、`max_turns`、`extra_args` 覆盖旧 `[claude]` 值（空 / `0` 回退）。只读通道（`mode:plan` 与 `[triage]`）使用各 CLI 自己的只读模式：Claude 仅给 `READ_ONLY_TOOLS`，Codex 用 `--sandbox read-only`，Gemini 不传自动编辑授权；Worker 写代码时分别使用 `workspace-write` / `auto_edit`。
+通过 `[runner].provider` 选择后端；`model`、`timeout_sec`、`max_turns`、`extra_args` 覆盖旧 `[claude]` 值（空 / `0` 回退）。只读通道（`mode:plan` 与 `[triage]`）使用各 CLI 自己的只读模式：Claude 仅给 `READ_ONLY_TOOLS`，Codex 用 `--sandbox read-only`，Antigravity 用 `--mode plan`；Worker 写代码时分别使用 `workspace-write` / `--dangerously-skip-permissions`。
 
 会话按后端隔离：`issue_tasks` 持久化 `(session_provider, session_id)`，切换后端时绝不把旧 CLI 的 session id 传给新后端 —— 原生 resume 停用一次，改为从 `.claimd-handoff.md` 接力上下文。这样避免了跨 CLI 会话静默串号。社区适配器可调用 `register_runner(name, cls)` 注册；`create_runner(..., provider_override=...)` 也让 `[triage].provider` 能用不同后端做交叉评审。
 
