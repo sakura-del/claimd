@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS issue_tasks (
     last_handled_sha    TEXT,                   -- 已完成聚合判定或已触发修复的 PR Commit SHA
     green_notified_sha  TEXT,                   -- 已发送全绿通知的 SHA（防重复评论）
     fix_rounds          INTEGER NOT NULL DEFAULT 0,
+    total_cost_usd      REAL NOT NULL DEFAULT 0.0,   -- 该 Issue 累计 claude 成本（USD）
+    total_turns         INTEGER NOT NULL DEFAULT 0,  -- 该 Issue 累计 claude 轮次
     allow_flags         TEXT NOT NULL DEFAULT '[]',
     claimed_at          INTEGER NOT NULL,
     warned_at           INTEGER,
@@ -46,14 +48,32 @@ CREATE TABLE IF NOT EXISTS worker_failures (
     epoch               INTEGER NOT NULL,
     failed_at           INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_usage (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_number        INTEGER NOT NULL,
+    cost_usd            REAL NOT NULL DEFAULT 0.0,
+    num_turns           INTEGER NOT NULL DEFAULT 0,
+    created_at          INTEGER NOT NULL
+);
 """
 
 
 def ensure_migrations(conn: sqlite3.Connection) -> None:
     """既有 state.db 只做幂等列迁移，绝不删表或重建数据。"""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(issue_tasks)").fetchall()}
-    if "worker_slot" not in cols:
-        conn.execute("ALTER TABLE issue_tasks ADD COLUMN worker_slot INTEGER DEFAULT 0")
+    migrations = {
+        "worker_slot": "ALTER TABLE issue_tasks ADD COLUMN worker_slot INTEGER DEFAULT 0",
+        "total_cost_usd": (
+            "ALTER TABLE issue_tasks ADD COLUMN total_cost_usd REAL NOT NULL DEFAULT 0.0"
+        ),
+        "total_turns": (
+            "ALTER TABLE issue_tasks ADD COLUMN total_turns INTEGER NOT NULL DEFAULT 0"
+        ),
+    }
+    for column, ddl in migrations.items():
+        if column not in cols:
+            conn.execute(ddl)
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
@@ -277,6 +297,39 @@ class TaskStore:
             "INSERT INTO worker_failures (issue_number, epoch, failed_at) VALUES (?, ?, ?)",
             (issue_number, epoch, int(time.time())),
         )
+
+    def add_task_usage(self, issue_number: int, cost_usd: float, num_turns: int) -> None:
+        """追加一条用量记录，并累加到 issue_tasks 的累计字段（单事务）。"""
+        now = int(time.time())
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                "INSERT INTO task_usage (issue_number, cost_usd, num_turns, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (issue_number, float(cost_usd), int(num_turns), now),
+            )
+            self.conn.execute(
+                "UPDATE issue_tasks SET total_cost_usd = total_cost_usd + ?,"
+                " total_turns = total_turns + ?, updated_at = ? WHERE issue_number = ?",
+                (float(cost_usd), int(num_turns), now, issue_number),
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def sum_daily_cost(self, since_ts: int) -> float:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) AS total FROM task_usage WHERE created_at >= ?",
+            (int(since_ts),),
+        ).fetchone()
+        return float(row["total"]) if row else 0.0
+
+    def sum_issue_cost(self, issue_number: int) -> float:
+        row = self.conn.execute(
+            "SELECT total_cost_usd FROM issue_tasks WHERE issue_number = ?", (issue_number,)
+        ).fetchone()
+        return float(row["total_cost_usd"]) if row else 0.0
 
     def count_recent_failures(self, issue_number: int, window_hours: int) -> int:
         since = int(time.time()) - window_hours * 3600

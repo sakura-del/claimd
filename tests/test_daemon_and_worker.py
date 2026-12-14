@@ -163,7 +163,7 @@ class WorkerFailureHandlingTests(unittest.TestCase):
                 with patch.object(worker, "run_quality_and_escalation_gates",
                                   return_value=(1, "tests failed", )), \
                         patch.object(worker, "invoke_claude",
-                                     return_value=("sid", "\nRELEASED: 放弃该任务")), \
+                                     return_value=("sid", "\nRELEASED: 放弃该任务", 0.0, 1)), \
                         patch.object(worker, "commit_working_tree_if_dirty") as commit:
                     code, output, _, _ = worker.run_gate_with_retries(
                         cfg, store, 41, claimed["epoch"], root, [], None, headless_env={}
@@ -260,7 +260,7 @@ class WorkerLifecycleLogTests(unittest.TestCase):
                         patch.object(worker, "commit_working_tree_if_dirty"), \
                         patch.object(worker, "write_handoff"), \
                         patch.object(worker, "invoke_claude",
-                                     return_value=("sid-1", "SUMMARY-TEXT")), \
+                                     return_value=("sid-1", "SUMMARY-TEXT", 0.02, 3)), \
                         patch.object(worker, "run_quality_and_escalation_gates",
                                      return_value=(0, "all good")), \
                         patch.object(worker, "safe_push_branch", return_value=(True, "")), \
@@ -540,6 +540,95 @@ class DeletedIssueHandlingTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["status"], "CLOSED")
         self.assertIsNone(row["worker_pgid"])
+
+
+class CostBudgetTests(unittest.TestCase):
+    def test_existing_db_migration_adds_cost_columns(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE issue_tasks (
+                    issue_number INTEGER PRIMARY KEY, status TEXT NOT NULL,
+                    epoch INTEGER NOT NULL DEFAULT 1, worker_pgid INTEGER,
+                    session_id TEXT, worktree_path TEXT NOT NULL,
+                    branch_name TEXT NOT NULL, pr_number INTEGER,
+                    last_handled_sha TEXT, green_notified_sha TEXT,
+                    fix_rounds INTEGER NOT NULL DEFAULT 0,
+                    allow_flags TEXT NOT NULL DEFAULT '[]',
+                    claimed_at INTEGER NOT NULL, warned_at INTEGER,
+                    needs_decision_at INTEGER, lease_until INTEGER NOT NULL,
+                    takeover_at INTEGER, updated_at INTEGER NOT NULL
+                );
+                INSERT INTO issue_tasks VALUES
+                    (7, 'CLOSED', 1, NULL, NULL, '/tmp/wt', 'agent/issue-7', NULL,
+                     NULL, NULL, 0, '[]', 1000, NULL, NULL, 2000, NULL, 1000);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = TaskStore(db)
+            try:
+                cols = {r[1] for r in store.conn.execute("PRAGMA table_info(issue_tasks)")}
+                self.assertIn("total_cost_usd", cols)
+                self.assertIn("total_turns", cols)
+                store.add_task_usage(7, 0.5, 4)
+                store.add_task_usage(7, 0.25, 2)
+                task = store.get_task(7)
+                assert task is not None
+                self.assertAlmostEqual(task["total_cost_usd"], 0.75)
+                self.assertEqual(task["total_turns"], 6)
+                self.assertAlmostEqual(store.sum_issue_cost(7), 0.75)
+                self.assertAlmostEqual(store.sum_daily_cost(int(time.time()) - 60), 0.75)
+                self.assertEqual(store.sum_daily_cost(int(time.time()) + 60), 0.0)
+                self.assertEqual(task["status"], "CLOSED")
+            finally:
+                store.close()
+
+    def test_per_issue_budget_escalates_with_exit_42(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.max_cost_per_issue_usd = 1.0
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(71, root / "wts", [], 600)
+                assert claimed is not None
+                with patch.object(
+                    worker, "run_quality_and_escalation_gates", return_value=(1, "tests failed")
+                ), patch.object(
+                    worker, "invoke_claude", return_value=("sid", "still failing", 2.5, 9)
+                ):
+                    code, output, _, _ = worker.run_gate_with_retries(
+                        cfg, store, 71, claimed["epoch"], root, [], None, headless_env={}
+                    )
+                self.assertEqual(code, 42)
+                self.assertIn("COST_BUDGET", output)
+                self.assertAlmostEqual(store.sum_issue_cost(71), 2.5)
+            finally:
+                store.close()
+
+    def test_daily_budget_skips_new_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_config(root, env={})
+            cfg.max_daily_cost_usd = 1.0
+            cfg.ensure_dirs()
+            store = TaskStore(cfg.db_path)
+            try:
+                claimed = store.try_claim_issue(81, root / "wts", [], 600)
+                assert claimed is not None
+                store.add_task_usage(81, 1.5, 5)
+                with patch.object(daemon, "list_claim_ready_issues") as list_issues:
+                    daemon.scan_claimable_issues(cfg, store)
+                list_issues.assert_not_called()
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

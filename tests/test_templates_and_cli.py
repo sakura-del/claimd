@@ -59,12 +59,16 @@ class CliTests(unittest.TestCase):
             args = argparse.Namespace(
                 repo=str(repo), with_templates=True, with_claude_md=False, init_labels=False
             )
-            code, output = _run_stdout(cli.command_init, args)
+            # No network in unit tests: pretend gh is absent so template rendering
+            # falls back to the maintainers-only CODEOWNERS placeholder.
+            with patch("claimd.cli.shutil.which", return_value=None):
+                code, output = _run_stdout(cli.command_init, args)
             self.assertEqual(code, 0)
             normalized = output.replace("\\", "/")
             self.assertIn("[OK] .github/PULL_REQUEST_TEMPLATE.md", normalized)
             self.assertTrue((repo / ".github" / "ISSUE_TEMPLATE" / "01-bug-report.yml").exists())
-            code, output = _run_stdout(cli.command_init, args)
+            with patch("claimd.cli.shutil.which", return_value=None):
+                code, output = _run_stdout(cli.command_init, args)
             self.assertEqual(code, 0)
             self.assertIn("[SKIP] .github/PULL_REQUEST_TEMPLATE.md", output.replace("\\", "/"))
 
@@ -135,13 +139,19 @@ class StatusJsonTests(unittest.TestCase):
             entry = payload["tasks"][0]
             self.assertEqual(
                 set(entry),
-                {"issue_number", "status", "pr_number", "epoch", "updated_at"},
+                {
+                    "issue_number", "status", "pr_number", "epoch", "updated_at",
+                    "total_cost_usd", "total_turns",
+                },
             )
             self.assertEqual(entry["issue_number"], 42)
             self.assertEqual(entry["status"], "PR_OPENED")
             self.assertEqual(entry["pr_number"], 99)
             self.assertEqual(entry["epoch"], 1)
             self.assertEqual(entry["updated_at"], task["updated_at"])
+            self.assertEqual(entry["total_cost_usd"], 0.0)
+            self.assertEqual(entry["total_turns"], 0)
+            self.assertEqual(payload["daemon"]["daily_cost_usd"], 0.0)
 
     def test_default_table_output_is_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

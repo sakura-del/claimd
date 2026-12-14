@@ -181,7 +181,7 @@ Tags `v*` publish `ghcr.io/sakura-del/claimd:latest`, `:<tag>`, and `:<major.min
 
 ## Configuration
 
-`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. See the commented generated file and [`examples/`](./examples/).
+`.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. Cost guards live in `[daemon]`: `max_cost_per_issue_usd` and `max_daily_cost_usd` (0 = unlimited); `claimd status` shows each task's `total_cost_usd` / `total_turns` plus the daemon's 24h `daily_cost_usd`. See the commented generated file and [`examples/`](./examples/).
 
 ## Guardrails & escalation protocol
 

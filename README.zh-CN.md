@@ -181,7 +181,7 @@ USER claimd
 
 ## 配置说明
 
-`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
+`.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。成本护栏在 `[daemon]`：`max_cost_per_issue_usd` 与 `max_daily_cost_usd`（0 = 不限）；`claimd status` 展示每个任务的 `total_cost_usd` / `total_turns`，以及 daemon 的 24h `daily_cost_usd`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
 
 ## 护栏与升级协议
 

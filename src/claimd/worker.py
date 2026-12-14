@@ -103,11 +103,15 @@ def invoke_claude(
     prompt: str,
     resume_session: str | None,
     headless_env: dict[str, str] | None = None,
-) -> tuple[str | None, str]:
-    """Invoke the configured runner while preserving the original worker API."""
+) -> tuple[str | None, str, float, int]:
+    """Invoke the configured runner while preserving the original worker API.
+
+    Returns ``(session_id, summary, cost_usd, num_turns)`` so callers can persist
+    usage for cost visibility and budget circuit breakers.
+    """
     env = headless_env if headless_env is not None else build_headless_env(cfg, 0)
     result = create_runner(cfg).invoke(worktree, prompt, resume_session, env)
-    return result.session_id, result.summary
+    return result.session_id, result.summary, result.cost_usd, result.num_turns
 
 
 def commit_working_tree_if_dirty(wt_path: Path, subject: str, body: str = "") -> None:
@@ -337,13 +341,25 @@ def run_gate_with_retries(
             f"```\n{output[-4000:]}\n```\n"
             "请直接修复上述报错；若确认必须越界修改，首行输出 `NEEDS_DECISION: <原因>`。"
         )
-        session_id, last_summary = invoke_claude(
+        session_id, last_summary, cost_usd, num_turns = invoke_claude(
             cfg,
             wt_path,
             repair_prompt,
             resume_session=session_id,
             headless_env=env,
         )
+        store.add_task_usage(issue_num, cost_usd, num_turns)
+        if (
+            cfg.max_cost_per_issue_usd > 0
+            and store.sum_issue_cost(issue_num) > cfg.max_cost_per_issue_usd
+        ):
+            return (
+                42,
+                f"COST_BUDGET: issue #{issue_num} exceeds "
+                f"${cfg.max_cost_per_issue_usd:.2f} per-issue budget",
+                session_id,
+                last_summary,
+            )
         if session_id and store.verify_epoch(issue_num, epoch):
             store.update_fields(issue_num, session_id=session_id)
         if last_summary.lstrip().startswith(("NEEDS_DECISION:", "RELEASED:")):
@@ -480,6 +496,8 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             if remote_note:
                 _wlog(f"remote sync merged human commits at {remote_sha[:8]}")
 
+        usage_cost = 0.0
+        usage_turns = 0
         if action == "fix":
             if prompt_language == "en":
                 prompt = UNTRUSTED_INPUT_GUARD + (
@@ -496,7 +514,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                     f"### 当前已获人工豁免项\n{allow_flags or '无'}\n\n"
                     "完成后请简要说明根因与验证结果。"
                 )
-            session_id, summary = invoke_claude(
+            session_id, summary, usage_cost, usage_turns = invoke_claude(
                 cfg, wt_path, prompt, resume_session=None, headless_env=headless_env
             )
 
@@ -524,7 +542,7 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                     "请基于现有代码继续完成修复并确保测试通过。"
                     f"{remote_note}"
                 )
-            session_id, summary = invoke_claude(
+            session_id, summary, usage_cost, usage_turns = invoke_claude(
                 cfg, wt_path, prompt, resume_session=session_id, headless_env=headless_env
             )
 
@@ -537,11 +555,33 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
                 f"{feedback_text[:12000]}"
                 f"{remote_note}"
             )
-            session_id, summary = invoke_claude(
+            session_id, summary, usage_cost, usage_turns = invoke_claude(
                 cfg, wt_path, prompt, resume_session=session_id, headless_env=headless_env
             )
         else:
             raise ValueError(f"未知 worker action: {action}")
+
+        if usage_cost or usage_turns:
+            store.add_task_usage(issue_num, usage_cost, usage_turns)
+            _wlog(
+                f"usage cost=${usage_cost:.4f} turns={usage_turns} "
+                f"issue_total=${store.sum_issue_cost(issue_num):.4f}"
+            )
+        if (
+            cfg.max_cost_per_issue_usd > 0
+            and store.sum_issue_cost(issue_num) > cfg.max_cost_per_issue_usd
+        ):
+            reason = (
+                f"COST_BUDGET: issue #{issue_num} spent "
+                f"${store.sum_issue_cost(issue_num):.2f} > "
+                f"per-issue budget ${cfg.max_cost_per_issue_usd:.2f}"
+            )
+            commit_working_tree_if_dirty(
+                wt_path, f"chore(claimd): save checkpoint for #{issue_num}"
+            )
+            write_handoff(wt_path, issue_num, reason, cfg.base_ref)
+            transition_needs_decision(cfg, store, issue_num, epoch, wt_path, branch, reason)
+            return
 
         _wlog(f"runner done session_id={session_id or '-'} summary_chars={len(summary)}")
         _wlog("--- runner summary ---")
