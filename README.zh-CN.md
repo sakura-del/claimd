@@ -183,6 +183,29 @@ USER claimd
 
 `.claimd.toml` 包含 `[repo]`、`[daemon]`、`[claude]`、`[runner]`、`[gates]` 和 `[isolation]`。文档中的标量均可通过 `CLAIMD_*` 环境变量覆盖，例如 `CLAIMD_BASE_BRANCH`、`CLAIMD_MAX_WORKERS`、`CLAIMD_TEST_CMD` 和 `CLAIMD_DB_URL_TEMPLATE`。协作相关键包括 `bot_login`、`auto_assign_bot`、`maintainers`、`trusted_users` 和 `ci_protected_paths`。成本护栏在 `[daemon]`：`max_cost_per_issue_usd` 与 `max_daily_cost_usd`（0 = 不限）；`claimd status` 展示每个任务的 `total_cost_usd` / `total_turns`，以及 daemon 的 24h `daily_cost_usd`。完整字段见生成的注释配置和 [`examples/`](./examples/)。
 
+## 多仓库编排
+
+一个 daemon 进程可以同时托管多个仓库，worktree、SQLite 状态与标签彼此隔离。在 `~/.config/claimd/repos.toml` 中登记（也可用 `--manifest` 指定；支持 `CLAIMD_MULTI_CONFIG` 与 `CLAIMD_MAX_TOTAL_WORKERS`）：
+
+```toml
+max_total_workers = 4   # 所有仓库共享的全局并发上限
+poll_interval_sec = 60
+
+[[repos]]
+path = "/home/ylin/dev/repo-a"
+
+[[repos]]
+path = "/home/ylin/dev/repo-b"
+```
+
+```bash
+claimd daemon --multi          # 单进程，共享一个全局 worker 预算
+claimd status --all            # 每个仓库一张表 + 总计
+claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...], "totals": {...}}
+```
+
+每个仓库仍使用自己的 `.claimd.toml`、`state.db` 和 worktree 根目录；`max_workers` 依旧是单仓上限，`max_total_workers` 约束 supervisor 的总派生数。某个仓库的 tick 失败只记日志，不会影响其他仓库。原有单仓命令（`claimd daemon`、`claimd status`）行为不变。
+
 ## 护栏与升级协议
 
 | 标签 | 含义 |

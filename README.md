@@ -183,6 +183,29 @@ Tags `v*` publish `ghcr.io/sakura-del/claimd:latest`, `:<tag>`, and `:<major.min
 
 `.claimd.toml` uses `[repo]`, `[daemon]`, `[claude]`, `[runner]`, `[gates]`, and `[isolation]`. Every documented scalar can be overridden with a `CLAIMD_*` environment variable (for example `CLAIMD_BASE_BRANCH`, `CLAIMD_MAX_WORKERS`, `CLAIMD_TEST_CMD`, and `CLAIMD_DB_URL_TEMPLATE`). Collaboration keys include `bot_login`, `auto_assign_bot`, `maintainers`, `trusted_users`, and `ci_protected_paths`. Cost guards live in `[daemon]`: `max_cost_per_issue_usd` and `max_daily_cost_usd` (0 = unlimited); `claimd status` shows each task's `total_cost_usd` / `total_turns` plus the daemon's 24h `daily_cost_usd`. See the commented generated file and [`examples/`](./examples/).
 
+## Multi-repo orchestration
+
+One daemon can supervise several repositories while keeping their worktrees, SQLite state, and labels isolated. Declare them in `~/.config/claimd/repos.toml` (or pass `--manifest`; `CLAIMD_MULTI_CONFIG` and `CLAIMD_MAX_TOTAL_WORKERS` also work):
+
+```toml
+max_total_workers = 4   # global cap across every repository
+poll_interval_sec = 60
+
+[[repos]]
+path = "/home/ylin/dev/repo-a"
+
+[[repos]]
+path = "/home/ylin/dev/repo-b"
+```
+
+```bash
+claimd daemon --multi          # one process, one global worker budget
+claimd status --all            # per-repo tables + totals
+claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...], "totals": {...}}
+```
+
+Each repository still uses its own `.claimd.toml`, `state.db`, and worktree root; `max_workers` stays the per-repo cap while `max_total_workers` bounds the total spawned by the supervisor. A tick that fails in one repository is logged and never stops the others. Existing single-repo commands (`claimd daemon`, `claimd status`) are unchanged.
+
 ## Guardrails & escalation protocol
 
 | Label | Meaning |

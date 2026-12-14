@@ -16,6 +16,7 @@ from . import __version__
 from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive
 from .gh_client import ensure_labels, get_authenticated_login
+from .multi import MultiRepoDaemon, MultiRepoError, load_multi_config
 from .templates import write_github_templates
 
 
@@ -290,55 +291,110 @@ def _status_task(row) -> dict[str, object]:
     }
 
 
-def command_status(args: argparse.Namespace) -> int:
-    cfg = load_config(args.repo)
-    as_json = bool(getattr(args, "json", False))
+def _load_status(cfg: Config) -> tuple[dict[str, object], list]:
+    """Return (daemon metadata, task rows) for one repository."""
     if not cfg.db_path.exists():
-        if as_json:
-            print(json.dumps({"daemon": _status_daemon(cfg), "tasks": []}, indent=2))
-        else:
-            print(f"No claimd tasks yet ({cfg.db_path} does not exist).")
-        return 0
+        return _status_daemon(cfg), []
     store = TaskStore(cfg.db_path)
     try:
         rows = store.conn.execute("SELECT * FROM issue_tasks ORDER BY updated_at DESC").fetchall()
+        active = sum(1 for row in rows if is_pgid_alive(row["worker_pgid"]))
+        closed = sum(1 for row in rows if row["status"] == "CLOSED")
+        daily_cost = store.sum_daily_cost(int(time.time()) - 24 * 3600)
+        return _status_daemon(cfg, active, closed, daily_cost), rows
+    finally:
+        store.close()
+
+
+def _print_status(cfg: Config, daemon_info: dict[str, object], rows: list) -> None:
+    if not rows:
+        if not cfg.db_path.exists():
+            print(f"No claimd tasks yet ({cfg.db_path} does not exist).")
+        else:
+            print("No claimd tasks yet.")
+        return
+    print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | COST   | LEASE_LEFT | BRANCH")
+    print("------+----------------+-------+------+-----------+------+--------+--------+------------+-------")
+    for row in rows:
+        pid = row["worker_pgid"]
+        alive = is_pgid_alive(pid)
+        print(
+            f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
+            f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
+            f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
+            f"{'$%.2f' % float(row['total_cost_usd'] or 0):<6} | "
+            f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"
+        )
+    print(
+        f"\nActive workers: {daemon_info['active_workers']}/{cfg.max_concurrent_workers} slots; "
+        f"closed tasks: {daemon_info['closed_tasks']}"
+    )
+
+
+def _all_status_entries(manifest: str | None):
+    multi = load_multi_config(manifest)
+    entries = []
+    for root in multi.repo_roots:
+        cfg = load_config(root)
+        daemon_info, rows = _load_status(cfg)
+        entries.append((cfg, daemon_info, rows))
+    return multi, entries
+
+
+def command_status(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "all", False):
+        try:
+            multi, entries = _all_status_entries(getattr(args, "manifest", None))
+        except MultiRepoError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 2
+        totals = {
+            "active_workers": sum(int(info["active_workers"]) for _, info, _ in entries),
+            "closed_tasks": sum(int(info["closed_tasks"]) for _, info, _ in entries),
+            "daily_cost_usd": sum(float(info["daily_cost_usd"]) for _, info, _ in entries),
+            "tasks": sum(len(rows) for _, _, rows in entries),
+        }
         if as_json:
-            active = sum(1 for row in rows if is_pgid_alive(row["worker_pgid"]))
-            closed = sum(1 for row in rows if row["status"] == "CLOSED")
-            daily_cost = store.sum_daily_cost(int(time.time()) - 24 * 3600)
             print(
                 json.dumps(
                     {
-                        "daemon": _status_daemon(cfg, active, closed, daily_cost),
-                        "tasks": [_status_task(row) for row in rows],
+                        "manifest": str(multi.manifest_path),
+                        "max_total_workers": multi.max_total_workers,
+                        "repos": [
+                            {
+                                "repo_root": str(cfg.repo_root),
+                                "db_path": str(cfg.db_path),
+                                "daemon": info,
+                                "tasks": [_status_task(row) for row in rows],
+                            }
+                            for cfg, info, rows in entries
+                        ],
+                        "totals": totals,
                     },
                     indent=2,
                 )
             )
             return 0
-        if not rows:
-            print("No claimd tasks yet.")
-            return 0
-        print("ISSUE | STATUS         | EPOCH | SLOT | PID/ALIVE | PR   | ROUNDS | COST   | LEASE_LEFT | BRANCH")
-        print("------+----------------+-------+------+-----------+------+--------+--------+------------+-------")
-        active = 0
-        closed = 0
-        for row in rows:
-            pid = row["worker_pgid"]
-            alive = is_pgid_alive(pid)
-            active += int(alive)
-            closed += int(row["status"] == "CLOSED")
-            print(
-                f"{row['issue_number']:<5} | {row['status']:<14} | {row['epoch']:<5} | "
-                f"{row['worker_slot'] or 0:<4} | {str(pid or '-'):>5}/{str(alive):<5} | "
-                f"{str(row['pr_number'] or '-'):<4} | {row['fix_rounds']:<6} | "
-                f"{'$%.2f' % float(row['total_cost_usd'] or 0):<6} | "
-                f"{_lease_text(row['lease_until']):<10} | {row['branch_name']}"
-            )
-        print(f"\nActive workers: {active}/{cfg.max_concurrent_workers} slots; closed tasks: {closed}")
+        print(f"MANIFEST: {multi.manifest_path}")
+        print(f"MAX_TOTAL_WORKERS: {multi.max_total_workers}\n")
+        for cfg, info, rows in entries:
+            print(f"== {cfg.repo_root} ==")
+            _print_status(cfg, info, rows)
+            print()
+        print(
+            f"TOTALS: active {totals['active_workers']}/{multi.max_total_workers} workers, "
+            f"closed {totals['closed_tasks']} tasks, daily cost ${totals['daily_cost_usd']:.2f}"
+        )
         return 0
-    finally:
-        store.close()
+
+    cfg = load_config(args.repo)
+    daemon_info, rows = _load_status(cfg)
+    if as_json:
+        print(json.dumps({"daemon": daemon_info, "tasks": [_status_task(r) for r in rows]}, indent=2))
+        return 0
+    _print_status(cfg, daemon_info, rows)
+    return 0
 
 
 def command_run(args: argparse.Namespace) -> int:
@@ -353,6 +409,9 @@ def command_run(args: argparse.Namespace) -> int:
 
 def command_daemon(args: argparse.Namespace) -> int:
     from .daemon import log, run_tick
+
+    if getattr(args, "multi", False):
+        return _run_multi_daemon(args)
 
     cfg = load_config(args.repo)
     cfg.ensure_dirs()
@@ -372,6 +431,29 @@ def command_daemon(args: argparse.Namespace) -> int:
         except Exception as exc:
             log.exception("Tick failed; retrying next cycle: %s", exc)
         stopped.wait(cfg.poll_interval_sec)
+    return 0
+
+
+def _run_multi_daemon(args: argparse.Namespace) -> int:
+    from .daemon import log
+
+    try:
+        supervisor = MultiRepoDaemon(load_multi_config(getattr(args, "manifest", None)))
+    except MultiRepoError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 2
+    stopped = threading.Event()
+
+    def request_stop(signum: int, _frame: object) -> None:
+        log.info("Received signal %s; stopping after the current tick", signum)
+        stopped.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, request_stop)
+    try:
+        supervisor.run_forever(stopped)
+    finally:
+        supervisor.close()
     return 0
 
 
@@ -471,6 +553,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", help="show SQLite task and lease status")
     status.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    status.add_argument("--all", action="store_true", help="aggregate every repository from the multi-repo manifest")
+    status.add_argument("--manifest", help="path to repos.toml (default: ~/.config/claimd/repos.toml)")
     status.set_defaults(handler=command_status)
 
     run = sub.add_parser("run", help="run one deterministic polling tick")
@@ -478,6 +562,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(handler=command_run)
 
     daemon = sub.add_parser("daemon", help="run the 24/7 polling loop")
+    daemon.add_argument("--multi", action="store_true", help="orchestrate all repositories from the manifest")
+    daemon.add_argument("--manifest", help="path to repos.toml (default: ~/.config/claimd/repos.toml)")
     daemon.set_defaults(handler=command_daemon)
 
     install = sub.add_parser("install-systemd", help="install a per-repository user service")

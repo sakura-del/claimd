@@ -7,6 +7,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .multi import WorkerBudget
 
 from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive, kill_worker_pgid
@@ -249,7 +253,9 @@ def scan_housekeeping(cfg: Config, dry_run: bool = False) -> None:
 # ---------------------------------------------------------------------------
 # 2. 租约巡检：Claimed -> Warned -> 宽限期恢复 或 强杀接管
 # ---------------------------------------------------------------------------
-def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
+def scan_active_leases(
+    cfg: Config, store: TaskStore, dry_run: bool = False, budget: "WorkerBudget | None" = None
+) -> None:
     now = int(time.time())
     tasks = store.list_by_statuses(("CLAIMED", "WARNED"))
 
@@ -353,6 +359,12 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
                 log.warning("Issue #%d grace expired, killing pgid=%s and taking over with epoch=%d", issue_num, t["worker_pgid"], new_epoch)
                 if dry_run:
                     continue
+                if budget is not None and budget.remaining <= 0:
+                    log.info(
+                        "No global worker slots available; deferring takeover for issue #%d",
+                        issue_num,
+                    )
+                    continue
 
                 kill_worker_pgid(t["worker_pgid"])
                 new_wt = (cfg.worktree_root / f"issue-{issue_num}-e{new_epoch}").resolve()
@@ -380,12 +392,16 @@ def scan_active_leases(cfg: Config, store: TaskStore, dry_run: bool = False) -> 
                     {"event": "takeover", "epoch": new_epoch},
                 )
                 spawn_worker(cfg, store, issue_num, new_epoch, action="fix", slot=slot)
+                if budget is not None:
+                    budget.consume()
 
 
 # ---------------------------------------------------------------------------
 # 3. NeedsDecision 巡检：人工拍板移除标签后热恢复会话
 # ---------------------------------------------------------------------------
-def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
+def scan_needs_decision(
+    cfg: Config, store: TaskStore, dry_run: bool = False, budget: "WorkerBudget | None" = None
+) -> None:
     now = int(time.time())
     for t in store.list_by_statuses(("NEEDS_DECISION",)):
         issue_num = t["issue_number"]
@@ -417,10 +433,12 @@ def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) ->
             continue
 
         if wt_path.exists():
-            if store.count_running_workers() >= cfg.max_concurrent_workers:
+            available = cfg.max_concurrent_workers - store.count_running_workers()
+            if budget is not None:
+                available = min(available, budget.remaining)
+            if available <= 0:
                 log.info(
-                    "All %d worker slots busy; deferring decision resume for issue #%d",
-                    cfg.max_concurrent_workers,
+                    "No worker slots available; deferring decision resume for issue #%d",
                     issue_num,
                 )
                 break
@@ -442,6 +460,8 @@ def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) ->
                 {"event": "decision_resumed", "epoch": t["epoch"], "allow": allow_flags},
             )
             spawn_worker(cfg, store, issue_num, t["epoch"], action="resume_decision")
+            if budget is not None:
+                budget.consume()
         else:
             # 若本地 Worktree 已被人工清理，则回退至待认领池
             store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
@@ -451,7 +471,9 @@ def scan_needs_decision(cfg: Config, store: TaskStore, dry_run: bool = False) ->
 # ---------------------------------------------------------------------------
 # 4. PROpened 巡检：CI + CodeRabbit 聚合防抖唤醒、3 轮熔断与 Closed 回收
 # ---------------------------------------------------------------------------
-def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
+def scan_open_prs(
+    cfg: Config, store: TaskStore, dry_run: bool = False, budget: "WorkerBudget | None" = None
+) -> None:
     now = int(time.time())
     for t in store.list_by_statuses(("PR_OPENED",)):
         issue_num = t["issue_number"]
@@ -557,10 +579,12 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
             log.info("[DryRun] Would wake session for PR #%d round %d", pr_num, next_round)
             continue
 
-        if store.count_running_workers() >= cfg.max_concurrent_workers:
+        available = cfg.max_concurrent_workers - store.count_running_workers()
+        if budget is not None:
+            available = min(available, budget.remaining)
+        if available <= 0:
             log.info(
-                "All %d worker slots busy; deferring PR #%d fix round",
-                cfg.max_concurrent_workers,
+                "No worker slots available; deferring PR #%d fix round",
                 pr_num,
             )
             break
@@ -605,14 +629,20 @@ def scan_open_prs(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
             lease_until=now + cfg.lease_duration_sec,
         )
         spawn_worker(cfg, store, issue_num, t["epoch"], action="resume_pr")
+        if budget is not None:
+            budget.consume()
 
 
 # ---------------------------------------------------------------------------
 # 5. Open 待办池扫描与原子认领
 # ---------------------------------------------------------------------------
-def scan_claimable_issues(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
+def scan_claimable_issues(
+    cfg: Config, store: TaskStore, dry_run: bool = False, budget: "WorkerBudget | None" = None
+) -> None:
     running = store.count_running_workers()
     available_slots = cfg.max_concurrent_workers - running
+    if budget is not None:
+        available_slots = min(available_slots, budget.remaining)
     if available_slots <= 0:
         return
 
@@ -683,24 +713,31 @@ def scan_claimable_issues(cfg: Config, store: TaskStore, dry_run: bool = False) 
             },
         )
         spawn_worker(cfg, store, issue_num, claimed["epoch"], action="fix", slot=slot)
+        if budget is not None:
+            budget.consume()
         available_slots -= 1
 
 
-_last_housekeeping_ts = 0.0
+_last_housekeeping_ts: dict[str, float] = {}
 
 
-def run_tick(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
-    global _last_housekeeping_ts
+def run_tick(
+    cfg: Config,
+    store: TaskStore,
+    dry_run: bool = False,
+    budget: "WorkerBudget | None" = None,
+) -> None:
     scan_main_ci_failures(cfg, store, dry_run=dry_run)
-    scan_active_leases(cfg, store, dry_run=dry_run)
-    scan_needs_decision(cfg, store, dry_run=dry_run)
-    scan_open_prs(cfg, store, dry_run=dry_run)
-    scan_claimable_issues(cfg, store, dry_run=dry_run)
+    scan_active_leases(cfg, store, dry_run=dry_run, budget=budget)
+    scan_needs_decision(cfg, store, dry_run=dry_run, budget=budget)
+    scan_open_prs(cfg, store, dry_run=dry_run, budget=budget)
+    scan_claimable_issues(cfg, store, dry_run=dry_run, budget=budget)
 
     now = time.time()
-    if now - _last_housekeeping_ts >= 3600:
+    key = str(cfg.repo_root)
+    if now - _last_housekeeping_ts.get(key, 0.0) >= 3600:
         scan_housekeeping(cfg, dry_run=dry_run)
-        _last_housekeeping_ts = now
+        _last_housekeeping_ts[key] = now
 
 
 def main() -> None:
