@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from .config import Config
 
 HANDOFF_FILES = {".claimd-handoff.md", ".claimd-feedback.md"}
+CLAIMD_CONFIG_FILE = ".claimd.toml"
 
 # 只上报规则名与文件名，绝不回显命中的密钥本身。
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -58,6 +59,18 @@ def _git_diff(wt_path: Path, base_ref: str, *extra: str) -> subprocess.Completed
         capture_output=True,
         check=False,
     )
+
+
+def _is_claimd_config_path(path: str) -> bool:
+    """Return True only for the repository-root ``.claimd.toml`` file.
+
+    Only the repo-root config is loaded by ``load_config()``, so nested files
+    such as ``examples/.claimd.toml`` must not match.
+    """
+    normalized = posixpath.normpath(path.strip().replace("\\", "/"))
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized == CLAIMD_CONFIG_FILE
 
 
 def _matches_protected_path(path: str, patterns: list[str]) -> bool:
@@ -188,12 +201,15 @@ def run_quality_and_escalation_gates(
         else []
     )
     ci_protected = [path for path in files if _matches_protected_path(path, cfg.ci_protected_paths)]
-    if (ci_protected or script_protected) and "allow:ci" not in allow_flags:
+    config_protected = [path for path in files if _is_claimd_config_path(path)]
+    if (ci_protected or script_protected or config_protected) and "allow:ci" not in allow_flags:
         # 仅 allow:docs / allow:large-diff 不可绕过；必须显式 allow:ci。
-        protected_either = list(dict.fromkeys(ci_protected + script_protected))
+        protected_either = list(
+            dict.fromkeys(ci_protected + script_protected + config_protected)
+        )
         listing = "\n".join(f"- {path}" for path in protected_either)
         return 42, (
-            "ESCALATION: CI/workflow or gate-script paths changed. "
+            "ESCALATION: CI/workflow, gate-script, or .claimd.toml paths changed. "
             "Add allow:ci to proceed.\n" + listing
         )
 

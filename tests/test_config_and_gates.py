@@ -354,6 +354,66 @@ class ConfigAndGateTests(unittest.TestCase):
             code, _ = run_quality_and_escalation_gates(cfg, wt, ["allow:ci"], os.environ.copy())
             self.assertEqual(code, 0)
 
+    def test_repo_root_claimd_toml_needs_allow_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp),
+                [".claimd.toml"],
+                contents={".claimd.toml": "[daemon]\npoll_interval_sec = 30\n"},
+            )
+            cfg = load_config(wt, env={})
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn(".claimd.toml", message)
+            self.assertIn("allow:ci", message)
+            # allow:docs / allow:large-diff must NOT bypass .claimd.toml protection.
+            code, message = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:docs", "allow:large-diff"], os.environ.copy()
+            )
+            self.assertEqual(code, 42)
+            self.assertIn(".claimd.toml", message)
+            self.assertIn("allow:ci", message)
+            # With allow:ci this check passes while other gates still apply.
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:ci"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+            object.__setattr__(cfg, "test_cmd", f'{sys.executable} -c "import sys; sys.exit(1)"')
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:ci"], os.environ.copy()
+            )
+            self.assertEqual(code, 1)
+
+    def test_claimd_toml_protected_even_with_custom_protected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp),
+                [".claimd.toml"],
+                contents={".claimd.toml": "[gates]\nci_protected_paths = []\nprotected_paths = []\n"},
+            )
+            cfg = load_config(wt, env={})
+            object.__setattr__(cfg, "ci_protected_paths", [".ci/"])
+            object.__setattr__(cfg, "protected_paths", ["specs/"])
+            code, message = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 42)
+            self.assertIn(".claimd.toml", message)
+            self.assertIn("allow:ci", message)
+            code, _ = run_quality_and_escalation_gates(
+                cfg, wt, ["allow:ci"], os.environ.copy()
+            )
+            self.assertEqual(code, 0)
+
+    def test_nested_claimd_toml_is_not_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = self._branch_with_files(
+                Path(tmp),
+                ["examples/.claimd.toml"],
+                contents={"examples/.claimd.toml": "[daemon]\npoll_interval_sec = 30\n"},
+            )
+            cfg = load_config(wt, env={})
+            code, _ = run_quality_and_escalation_gates(cfg, wt, [], os.environ.copy())
+            self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

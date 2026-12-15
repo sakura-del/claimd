@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import Config
 from .db import TaskStore
-from .gates import _custom_script_paths, _matches_protected_path
+from .gates import _custom_script_paths, _is_claimd_config_path, _matches_protected_path
 from .gh_client import (
     TRIAGE_VERDICT_LABELS,
     format_maintainer_cc,
@@ -78,6 +78,8 @@ def collect_hard_flags(
         flags.append("too_many_files")
     if any(_matches_protected_path(path, cfg.ci_protected_paths) for path in changed):
         flags.append("ci_protected_path")
+    if any(_is_claimd_config_path(path) for path in changed):
+        flags.append("claimd_config")
     script_paths = {
         item.replace("\\", "/") for item in _custom_script_paths(cfg) if item.strip()
     }

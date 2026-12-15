@@ -94,6 +94,38 @@ class PrTriageTests(unittest.TestCase):
         label.assert_called_once()
         self.assertEqual(label.call_args.args[2], "NEEDS_DECISION")
 
+    def test_claimd_toml_hard_flag_downgrades_merge_ready(self) -> None:
+        object.__setattr__(self.cfg, "ci_protected_paths", [".ci/"])
+        object.__setattr__(self.cfg, "protected_paths", ["specs/"])
+        flags = triage.collect_hard_flags(self.cfg, [{"filename": ".claimd.toml"}])
+        self.assertEqual(flags, ["claimd_config"])
+        self.assertEqual(triage.enforced_verdict("MERGE_READY", flags), "NEEDS_DECISION")
+
+        summary = "VERDICT: MERGE_READY\n\n### Value\n- config tweak\n"
+        with patch.object(
+            triage, "get_pr_files", return_value=[{"filename": ".claimd.toml"}]
+        ), patch.object(triage, "get_pr_diff", return_value=""), patch.object(
+            triage,
+            "create_runner",
+            return_value=SimpleNamespace(invoke=lambda *a, **k: _runner_result(summary)),
+        ), patch.object(triage, "build_headless_env", return_value={}), patch.object(
+            triage, "post_pr_comment"
+        ) as comment, patch.object(triage, "set_pr_triage_label") as label:
+            result = triage.run_pr_triage(self.cfg, self.store, _pr(14, "m" * 40))
+        self.assertEqual(result["verdict"], "NEEDS_DECISION")
+        self.assertIn("claimd_config", result["hard_flags"])
+        body = comment.call_args.args[2]
+        self.assertIn("[Hard Gate Override]", body)
+        self.assertIn("`claimd_config`", body)
+        label.assert_called_once()
+        self.assertEqual(label.call_args.args[2], "NEEDS_DECISION")
+
+    def test_nested_claimd_toml_does_not_trigger_claimd_config_flag(self) -> None:
+        flags = triage.collect_hard_flags(self.cfg, [{"filename": "examples/.claimd.toml"}])
+        self.assertNotIn("claimd_config", flags)
+        self.assertEqual(flags, [])
+        self.assertEqual(triage.enforced_verdict("MERGE_READY", flags), "MERGE_READY")
+
     # 4. 超长 diff 截断并封顶
     def test_truncated_diff_forces_needs_decision(self) -> None:
         object.__setattr__(self.cfg, "triage_max_diff_chars", 100)
