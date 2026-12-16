@@ -407,6 +407,31 @@ def get_pr_files(repo_root: Path, pr_number: int) -> list[dict[str, Any]]:
             return [
                 {
                     "filename": it.get("filename") or "",
+                    "previous_filename": str(it.get("previous_filename") or ""),
+                    "status": it.get("status") or "",
+                    "additions": int(it.get("additions") or 0),
+                    "deletions": int(it.get("deletions") or 0),
+                    "changes": int(it.get("changes") or 0),
+                }
+                for it in data
+                if isinstance(it, dict)
+            ]
+    # REST 不可用时退回 gh api（同样保留 previous_filename，覆盖改名）。
+    res = run_gh(
+        ["api", f"repos/{{owner}}/{{repo}}/pulls/{int(pr_number)}/files?per_page=100"],
+        cwd=repo_root,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, list):
+            return [
+                {
+                    "filename": it.get("filename") or it.get("path") or "",
+                    "previous_filename": str(it.get("previous_filename") or ""),
                     "status": it.get("status") or "",
                     "additions": int(it.get("additions") or 0),
                     "deletions": int(it.get("deletions") or 0),
@@ -429,6 +454,7 @@ def get_pr_files(repo_root: Path, pr_number: int) -> list[dict[str, Any]]:
     return [
         {
             "filename": it.get("path") or it.get("filename") or "",
+            "previous_filename": str(it.get("previous_filename") or ""),
             "status": "",
             "additions": int(it.get("additions") or 0),
             "deletions": int(it.get("deletions") or 0),
