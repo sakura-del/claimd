@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -629,6 +630,238 @@ class CostBudgetTests(unittest.TestCase):
                 list_issues.assert_not_called()
             finally:
                 store.close()
+
+
+class PrFixObservabilityAndSafetyTests(unittest.TestCase):
+    """Regression coverage for PR fix observability and safety guards."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _pr_task(self, issue_num: int, worktree: Path, pr_number: int) -> None:
+        claimed = self.store.try_claim_issue(issue_num, self.root / "wts", [], 5400)
+        assert claimed is not None
+        worktree.mkdir(parents=True, exist_ok=True)
+        self.store.update_fields(
+            issue_num,
+            status="PR_OPENED",
+            pr_number=pr_number,
+            worktree_path=str(worktree),
+            branch_name=f"agent/issue-{issue_num}",
+            worker_pgid=None,
+        )
+
+    def test_resume_pr_posts_started_comment_with_round_and_reasons(self) -> None:
+        wt = self.root / "wt101"
+        self._pr_task(101, wt, 501)
+        pr_info = _open_pr_info("deadbeef", failed=True)
+        pr_info["actionable_feedback"] = ["File `a.py:1`: unresolved"]
+        comments: list[tuple[str, dict]] = []
+        with patch.object(
+            daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
+        ), patch.object(daemon, "pause_for_human_takeover", return_value=False), patch.object(
+            daemon, "inspect_pr_status", return_value=pr_info
+        ), patch.object(daemon, "fetch_failed_check_logs", return_value="FAIL LOG"), patch.object(
+            daemon, "spawn_worker"
+        ) as spawn, patch.object(daemon, "set_issue_status_label"), patch.object(
+            daemon, "run_gh"
+        ), patch.object(
+            daemon,
+            "post_fsm_comment",
+            side_effect=lambda *a, **k: comments.append((a[2], a[3])),
+        ):
+            daemon.scan_open_prs(self.cfg, self.store)
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs["action"], "resume_pr")
+        started = [(body, meta) for body, meta in comments if meta.get("event") == "pr_fix_started"]
+        self.assertEqual(len(started), 1)
+        body, meta = started[0]
+        self.assertIn("第 1/3 轮自动修复", body)
+        self.assertIn("`ci`", body)
+        self.assertIn("未解决评审意见 1 条", body)
+        self.assertEqual(meta["round"], 1)
+
+    def test_cancelled_check_run_is_not_treated_as_failure(self) -> None:
+        payload = {
+            "state": "OPEN",
+            "isDraft": True,
+            "headRefOid": "abc123",
+            "url": "https://example.invalid/pr/7",
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "oid": "abc123",
+                            "pushedDate": "2026-01-01T00:00:00Z",
+                            "committedDate": "2026-01-01T00:00:00Z",
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "nodes": [
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "ci-cancelled",
+                                            "status": "COMPLETED",
+                                            "conclusion": "CANCELLED",
+                                            "detailsUrl": "https://example.invalid/run/1",
+                                        },
+                                        {
+                                            "__typename": "CheckRun",
+                                            "name": "lint",
+                                            "status": "COMPLETED",
+                                            "conclusion": "FAILURE",
+                                            "detailsUrl": "https://example.invalid/run/2",
+                                        },
+                                    ]
+                                },
+                            },
+                        }
+                    }
+                ]
+            },
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": []},
+        }
+        graphql = json.dumps({"data": {"repository": {"pullRequest": payload}}})
+        with patch("claimd.gh_client.get_repo_owner_name", return_value=("o", "r")), patch(
+            "claimd.gh_client.run_gh", return_value=MagicMock(stdout=graphql)
+        ):
+            info = daemon.inspect_pr_status(self.cfg.repo_root, 7, [], [])
+        names = [check["name"] for check in info["failed_checks"]]
+        self.assertEqual(names, ["lint"])
+
+    def test_dead_resume_pr_worker_escalates_instead_of_sticking(self) -> None:
+        wt = self.root / "wt102"
+        self._pr_task(102, wt, 502)
+        self.store.update_fields(102, worker_pgid=888888, last_handled_sha="deadbeef")
+        comments: list[tuple[str, dict]] = []
+        with patch.object(
+            daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
+        ), patch.object(daemon, "is_pgid_alive", return_value=False), patch.object(
+            daemon, "pause_for_human_takeover", return_value=False
+        ), patch.object(daemon, "inspect_pr_status") as inspect, patch.object(
+            daemon, "set_issue_status_label"
+        ), patch.object(
+            daemon,
+            "post_fsm_comment",
+            side_effect=lambda *a, **k: comments.append((a[2], a[3])),
+        ):
+            daemon.scan_open_prs(self.cfg, self.store)
+        inspect.assert_not_called()
+        task = self.store.get_task(102)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        self.assertIsNone(task["worker_pgid"])
+        self.assertTrue(any(meta.get("event") == "resume_pr_crashed" for _, meta in comments))
+
+    def test_resume_pr_without_new_commit_escalates_to_needs_decision(self) -> None:
+        wt = self.root / "wt103"
+        claimed = self.store.try_claim_issue(103, self.root / "wts", [], 5400)
+        assert claimed is not None
+        wt.mkdir()
+        self.store.update_fields(
+            103,
+            status="PR_OPENED",
+            pr_number=503,
+            worktree_path=str(wt),
+            branch_name="agent/issue-103",
+            worker_pgid=None,
+        )
+        detail = {"state": "OPEN", "labels": [], "title": "x", "body": "y"}
+        run_result = MagicMock(stdout="abc1234567890", returncode=0)
+        comments: list[str] = []
+        with patch.object(worker, "load_config", return_value=self.cfg), patch.object(
+            worker, "TaskStore", return_value=self.store
+        ), patch.object(
+            worker, "get_remote_branch_sha", return_value="abc1234567890"
+        ), patch.object(worker, "build_headless_env", return_value={}), patch.object(
+            worker, "get_issue_detail", return_value=detail
+        ), patch.object(
+            worker, "sync_remote_human_commits", return_value=(True, "", "")
+        ), patch.object(
+            worker, "invoke_claude", return_value=("sid", "nothing to change", 0.0, 1)
+        ), patch.object(worker, "commit_working_tree_if_dirty"), patch.object(
+            worker, "write_handoff"
+        ), patch.object(
+            worker, "run_gate_with_retries", return_value=(0, "ok", None, "")
+        ), patch.object(
+            worker, "safe_push_branch", return_value=(True, "")
+        ), patch.object(
+            worker, "run_cmd", return_value=run_result
+        ), patch.object(
+            worker, "set_issue_status_label"
+        ), patch.object(
+            worker, "post_fsm_comment", side_effect=lambda *a, **k: comments.append(a[2])
+        ):
+            worker.execute_worker("resume_pr", 103, claimed["epoch"])
+        task = self.store.get_task(103)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        self.assertIsNone(task["worker_pgid"])
+        self.assertTrue(any("AUTO_FIX_NO_COMMIT" in body for body in comments))
+
+    def test_daily_budget_blocks_resume_pr_and_decision(self) -> None:
+        self.cfg.max_daily_cost_usd = 1.0
+        wt = self.root / "wt104"
+        self._pr_task(104, wt, 504)
+        wt2 = self.root / "wt105"
+        wt2.mkdir()
+        claimed = self.store.try_claim_issue(105, self.root / "wts", [], 5400)
+        assert claimed is not None
+        self.store.update_fields(
+            105,
+            status="NEEDS_DECISION",
+            worktree_path=str(wt2),
+            branch_name="agent/issue-105",
+            worker_pgid=None,
+            fix_rounds=0,
+        )
+        self.store.add_task_usage(105, 1.5, 3)
+        pr_info = _open_pr_info("deadbeef", failed=True)
+        with patch.object(
+            daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
+        ), patch.object(daemon, "pause_for_human_takeover", return_value=False), patch.object(
+            daemon, "inspect_pr_status", return_value=pr_info
+        ), patch.object(daemon, "fetch_failed_check_logs", return_value="LOG"), patch.object(
+            daemon, "spawn_worker"
+        ) as spawn_pr, patch.object(daemon, "set_issue_status_label"), patch.object(
+            daemon, "post_fsm_comment"
+        ):
+            daemon.scan_open_prs(self.cfg, self.store)
+        spawn_pr.assert_not_called()
+        task = self.store.get_task(104)
+        assert task is not None
+        self.assertEqual(task["fix_rounds"], 0)
+        self.assertFalse((wt / ".claimd-feedback.md").exists())
+        with patch.object(
+            daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
+        ), patch.object(daemon, "has_human_assignee", return_value=False), patch.object(
+            daemon, "spawn_worker"
+        ) as spawn_dec, patch.object(daemon, "set_issue_status_label"), patch.object(
+            daemon, "post_fsm_comment"
+        ):
+            daemon.scan_needs_decision(self.cfg, self.store)
+        spawn_dec.assert_not_called()
+        task = self.store.get_task(105)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+
+    def test_empty_failed_run_log_produces_actionable_placeholder(self) -> None:
+        failed = [{"name": "ci", "url": "https://github.com/o/r/actions/runs/123/job/456"}]
+        with patch("claimd.gh_client.fetch_failed_run_tail", return_value=("fp", "")) as fetch:
+            text = daemon.fetch_failed_check_logs(self.cfg.repo_root, failed)
+        fetch.assert_called_once()
+        self.assertIn("未能获取失败日志", text)
+        self.assertIn("https://github.com/o/r/actions/runs/123/job/456", text)
+        self.assertNotIn("```\n\n```", text)
 
 
 if __name__ == "__main__":

@@ -808,7 +808,7 @@ def inspect_pr_status(
                 if ctx.get("status") != "COMPLETED":
                     checks_pending = True
                 elif ctx.get("conclusion") in (
-                    "FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"
+                    "FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"
                 ):
                     failed_checks.append(
                         {"name": ctx.get("name", "check"), "url": ctx.get("detailsUrl", "")}
@@ -896,7 +896,14 @@ def fetch_failed_check_logs(repo_root: Path, failed_checks: list[dict[str, str]]
             run_id = m.group(1)
             seen_runs.add(run_id)
             _, tail = fetch_failed_run_tail(repo_root, int(run_id), max_chars=3500)
-            chunks.append(f"### Failed Check `{chk['name']}` (Run {run_id})\n```\n{tail}\n```")
+            if tail.strip():
+                chunks.append(f"### Failed Check `{chk['name']}` (Run {run_id})\n```\n{tail}\n```")
+            else:
+                chunks.append(
+                    f"### Failed Check `{chk['name']}` (Run {run_id})\n"
+                    "未能获取失败日志（日志为空、已过期或作业尚未启动，例如 STARTUP_FAILURE）。\n"
+                    f"Run URL: {url or '不可用'}"
+                )
         else:
             chunks.append(f"### Failed Check `{chk['name']}`\nURL: {url}")
     return "\n\n".join(chunks)
