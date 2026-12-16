@@ -179,7 +179,9 @@ def run_quality_and_escalation_gates(
 ) -> tuple[int, str]:
     """Run deterministic repository gates. 42 means human escalation, 10 means no changes."""
     gate_env = dict(os.environ if env is None else env)
-    changed = _git_diff(wt_path, cfg.base_ref, "--name-only")
+    # Rename detection would hide the old path (e.g. `git mv .claimd.toml x`),
+    # letting a PR silently delete the protected file from its protected path.
+    changed = _git_diff(wt_path, cfg.base_ref, "--no-renames", "--name-only")
     if changed.returncode != 0:
         return changed.returncode or 1, changed.stderr.strip() or changed.stdout.strip()
     files = [line.strip() for line in changed.stdout.splitlines() if line.strip()]

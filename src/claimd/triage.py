@@ -71,19 +71,30 @@ def collect_hard_flags(
 ) -> list[str]:
     """调用 LLM 之前由确定性代码算出硬门禁项；命中即封顶 NEEDS_DECISION。"""
     changed = [str(item.get("filename") or "") for item in files if item.get("filename")]
+    # 裸 `filename` 会被 rename 折叠；同时检查旧路径，防止 `git mv .claimd.toml x`
+    # 之类改名把受保护文件移出受保护路径而逃过硬门禁。
+    touched = [
+        path
+        for item in files
+        for path in (
+            str(item.get("filename") or ""),
+            str(item.get("previous_filename") or ""),
+        )
+        if path
+    ]
     flags: list[str] = []
     if diff_truncated:
         flags.append("diff_truncated")
     if len(changed) > cfg.max_changed_files:
         flags.append("too_many_files")
-    if any(_matches_protected_path(path, cfg.ci_protected_paths) for path in changed):
+    if any(_matches_protected_path(path, cfg.ci_protected_paths) for path in touched):
         flags.append("ci_protected_path")
-    if any(_is_claimd_config_path(path) for path in changed):
+    if any(_is_claimd_config_path(path) for path in touched):
         flags.append("claimd_config")
     script_paths = {
         item.replace("\\", "/") for item in _custom_script_paths(cfg) if item.strip()
     }
-    for path in changed:
+    for path in touched:
         normalized = path.replace("\\", "/")
         if any(
             normalized == script or normalized.startswith(script.rstrip("/") + "/")
@@ -91,7 +102,7 @@ def collect_hard_flags(
         ):
             flags.append("gate_script")
             break
-    if any(Path(path).name in DEPENDENCY_FILES for path in changed):
+    if any(Path(path).name in DEPENDENCY_FILES for path in touched):
         flags.append("dependency_change")
     return flags
 

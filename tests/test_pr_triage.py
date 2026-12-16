@@ -126,6 +126,58 @@ class PrTriageTests(unittest.TestCase):
         self.assertEqual(flags, [])
         self.assertEqual(triage.enforced_verdict("MERGE_READY", flags), "MERGE_READY")
 
+    def test_renamed_claimd_toml_still_triggers_hard_flag(self) -> None:
+        flags = triage.collect_hard_flags(
+            self.cfg,
+            [{"filename": "saved-config.toml", "previous_filename": ".claimd.toml"}],
+        )
+        self.assertIn("claimd_config", flags)
+        self.assertEqual(triage.enforced_verdict("MERGE_READY", flags), "NEEDS_DECISION")
+
+    def test_renamed_ci_workflow_still_triggers_hard_flag(self) -> None:
+        flags = triage.collect_hard_flags(
+            self.cfg,
+            [{"filename": "ci-disabled.yml", "previous_filename": ".github/workflows/ci.yml"}],
+        )
+        self.assertIn("ci_protected_path", flags)
+
+    def test_get_pr_files_preserves_previous_filename(self) -> None:
+        payload = [
+            {
+                "filename": "saved-config.toml",
+                "previous_filename": ".claimd.toml",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+                "changes": 0,
+            }
+        ]
+        with patch.object(gh_client, "_repo_slug", return_value=("o", "r")), patch.object(
+            gh_client, "_rest_get", return_value=payload
+        ):
+            files = gh_client.get_pr_files(self.root, 50)
+        self.assertEqual(files[0]["previous_filename"], ".claimd.toml")
+
+    def test_get_pr_files_gh_api_fallback_preserves_previous_filename(self) -> None:
+        payload = [
+            {
+                "filename": "saved-config.toml",
+                "previous_filename": ".claimd.toml",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+                "changes": 0,
+            }
+        ]
+        import json as _json
+
+        fake = SimpleNamespace(returncode=0, stdout=_json.dumps(payload))
+        with patch.object(gh_client, "_repo_slug", return_value=None), patch.object(
+            gh_client, "run_gh", return_value=fake
+        ):
+            files = gh_client.get_pr_files(self.root, 50)
+        self.assertEqual(files[0]["previous_filename"], ".claimd.toml")
+
     # 4. 超长 diff 截断并封顶
     def test_truncated_diff_forces_needs_decision(self) -> None:
         object.__setattr__(self.cfg, "triage_max_diff_chars", 100)
