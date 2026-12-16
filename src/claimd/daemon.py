@@ -480,6 +480,16 @@ def scan_needs_decision(
             continue
 
         if wt_path.exists():
+            if cfg.max_daily_cost_usd > 0:
+                spent = store.sum_daily_cost(now - 86400)
+                if spent >= cfg.max_daily_cost_usd:
+                    log.warning(
+                        "Daily cost budget reached ($%.2f/$%.2f); skip decision resume for issue #%d",
+                        spent,
+                        cfg.max_daily_cost_usd,
+                        issue_num,
+                    )
+                    break
             available = cfg.max_concurrent_workers - store.count_running_workers()
             if budget is not None:
                 available = min(available, budget.remaining)
@@ -544,8 +554,37 @@ def scan_open_prs(
                 detail.get("state"),
             )
             continue
-        if is_pgid_alive(t["worker_pgid"]) or not pr_num:
+        worker_pgid = t["worker_pgid"]
+        if is_pgid_alive(worker_pgid) or not pr_num:
             pause_for_human_takeover(cfg, store, t, detail, dry_run)
+            continue
+
+        if worker_pgid is not None:
+            if pause_for_human_takeover(cfg, store, t, detail, dry_run):
+                continue
+            log.warning(
+                "Worker process pgid=%s for issue #%d (PR #%d) died unexpectedly; escalating",
+                worker_pgid,
+                issue_num,
+                pr_num,
+            )
+            if not dry_run:
+                store.update_fields(
+                    issue_num,
+                    status="NEEDS_DECISION",
+                    worker_pgid=None,
+                    needs_decision_at=now,
+                )
+                set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
+                post_fsm_comment(
+                    cfg.repo_root,
+                    issue_num,
+                    f"⚠️ **PR #{pr_num} 的自动修复会话进程（pgid `{worker_pgid}`）已意外终止**，"
+                    "Worktree 现场已保留；已转 `NeedsDecision` 防止任务永久卡死。\n\n"
+                    "👉 请排查进程被终止原因（OOM / 被 kill 等），完成后移除 `status:needs-decision` 标签继续。"
+                    + format_maintainer_cc(cfg.maintainers, cfg.bot_github_login),
+                    {"event": "resume_pr_crashed", "pr": pr_num, "pgid": worker_pgid},
+                )
             continue
 
         pr_info = inspect_pr_status(
@@ -626,6 +665,17 @@ def scan_open_prs(
             log.info("[DryRun] Would wake session for PR #%d round %d", pr_num, next_round)
             continue
 
+        if cfg.max_daily_cost_usd > 0:
+            spent = store.sum_daily_cost(now - 86400)
+            if spent >= cfg.max_daily_cost_usd:
+                log.warning(
+                    "Daily cost budget reached ($%.2f/$%.2f); skip PR #%d fix wakeup",
+                    spent,
+                    cfg.max_daily_cost_usd,
+                    pr_num,
+                )
+                break
+
         available = cfg.max_concurrent_workers - store.count_running_workers()
         if budget is not None:
             available = min(available, budget.remaining)
@@ -674,6 +724,25 @@ def scan_open_prs(
             fix_rounds=next_round,
             last_handled_sha=head_sha,
             lease_until=now + cfg.lease_duration_sec,
+        )
+        reasons: list[str] = []
+        if failed_checks:
+            names = "、".join(f"`{c.get('name', 'check')}`" for c in failed_checks)
+            reasons.append(f"CI 失败：{names}")
+        if feedback_items:
+            reasons.append(f"未解决评审意见 {len(feedback_items)} 条")
+        reason_text = "；".join(reasons) or "新的失败状态"
+        post_fsm_comment(
+            cfg.repo_root,
+            issue_num,
+            f"🔧 **PR #{pr_num} 触发第 {next_round}/{cfg.max_pr_fix_rounds} 轮自动修复**：{reason_text}。"
+            "已将失败日志与未解决评审意见汇总至 `.claimd-feedback.md` 并唤醒原会话。",
+            {
+                "event": "pr_fix_started",
+                "pr": pr_num,
+                "sha": head_sha,
+                "round": next_round,
+            },
         )
         spawn_worker(cfg, store, issue_num, t["epoch"], action="resume_pr")
         if budget is not None:

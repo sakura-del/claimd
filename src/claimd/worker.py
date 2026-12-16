@@ -772,6 +772,18 @@ def execute_worker(action: str, issue_num: int, epoch: int) -> None:
             return
         head_sha = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_path).stdout.strip()
 
+        if action == "resume_pr" and head_sha == initial_remote_sha:
+            reason = (
+                "AUTO_FIX_NO_COMMIT: 原会话未产生新的提交 "
+                f"（远端分支 `{branch}` 仍为 `{head_sha[:8]}`）。"
+                "若 CI 红灯为外部抖动，请人工重跑失败 Check；核对后移除 `status:needs-decision` 标签继续。"
+            )
+            write_handoff(wt_path, issue_num, reason, cfg.base_ref)
+            transition_needs_decision(
+                cfg, store, issue_num, epoch, wt_path, branch, reason, skip_push=True
+            )
+            return
+
         pr_number = task["pr_number"]
         if not pr_number:
             # 检查是否已有同分支 Open PR（例如从 NeedsDecision WIP 分支恢复）
