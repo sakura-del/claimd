@@ -48,6 +48,14 @@ logging.basicConfig(
 )
 log = logging.getLogger("claimd.l0")
 
+# (issue_number, head_sha) -> 连续因 CI 失败日志不可用而跳过自动修复的次数。
+# 只用于诊断；日志恢复或 head 变化后清零，进程重启后从头计数。
+_log_fetch_skip_streaks: dict[tuple[int, str], int] = {}
+
+
+def reset_log_fetch_skip_streaks() -> None:
+    _log_fetch_skip_streaks.clear()
+
 
 def close_managed_log_handlers(logger: logging.Logger | None = None) -> None:
     """Detach and close any RotatingFileHandler previously installed by claimd."""
@@ -175,7 +183,18 @@ def scan_main_ci_failures(cfg: Config, store: TaskStore, dry_run: bool = False) 
         if created_ts is not None and created_ts < lookback_before:
             continue  # 历史陈旧失败不自动开单，避免首次启用时批量刷单
         run_id = int(r["databaseId"])
-        fp, log_tail = fetch_failed_run_tail(cfg.repo_root, run_id)
+        fetched = fetch_failed_run_tail(cfg.repo_root, run_id)
+        if not fetched.ok:
+            log.warning(
+                "Main CI workflow %s run %d failure logs unavailable (%s); "
+                "skipping incident handling this tick",
+                wf_name,
+                run_id,
+                fetched.error or "unknown error",
+            )
+            continue
+        fp = fetched.fingerprint
+        log_tail = fetched.tail
         full_fp = f"{wf_name}:{fp}"
 
         row = store.conn.execute(
@@ -475,6 +494,76 @@ def scan_needs_decision(
             continue
 
         # 人工已移除 status:needs-decision 标签
+        pr_num = t["pr_number"]
+        if pr_num:
+            try:
+                pr_info = inspect_pr_status(
+                    cfg.repo_root,
+                    int(pr_num),
+                    cfg.review_bots,
+                    trusted_users=cfg.trusted_users,
+                )
+            except Exception as exc:
+                log.warning(
+                    "PR #%d status unavailable for decision-approved issue #%d: %s; "
+                    "keeping NEEDS_DECISION for retry",
+                    int(pr_num),
+                    issue_num,
+                    exc,
+                )
+                continue
+            head_sha = pr_info.get("head_sha") or ""
+            if (
+                head_sha
+                and pr_info.get("state") == "OPEN"
+                and not pr_info.get("checks_pending")
+                and not pr_info.get("failed_checks")
+                and not pr_info.get("actionable_feedback")
+            ):
+                if dry_run:
+                    log.info(
+                        "[DryRun] Would return decision-approved issue #%d to PR_OPENED "
+                        "for green PR #%d (SHA %s) without waking AI",
+                        issue_num,
+                        int(pr_num),
+                        head_sha[:8],
+                    )
+                    continue
+                allow_flags = extract_allow_flags(labels)
+                store.update_fields(
+                    issue_num,
+                    status="PR_OPENED",
+                    allow_flags=json.dumps(allow_flags),
+                    needs_decision_at=None,
+                    worker_pgid=None,
+                    fix_rounds=0,
+                    # 让同 tick 后面的 scan_open_prs 重新评估该 head 并通知人工。
+                    last_handled_sha=None,
+                )
+                set_issue_status_label(cfg.repo_root, issue_num, "status:pr-opened", labels)
+                post_fsm_comment(
+                    cfg.repo_root,
+                    issue_num,
+                    f"✅ **检测到人工拍板完成（豁免项：`{allow_flags or '无'}`），"
+                    f"PR #{pr_num}（`{head_sha[:8]}`）最新提交 CI 已全绿，"
+                    "直接恢复 PR 监控并通知人工 Review/Merge，不再唤醒 AI 会话**。",
+                    {
+                        "event": "decision_resumed_green",
+                        "epoch": t["epoch"],
+                        "allow": allow_flags,
+                        "pr": int(pr_num),
+                        "sha": head_sha,
+                    },
+                )
+                log.info(
+                    "Decision-approved issue #%d has green PR #%d (SHA %s); "
+                    "returned to PR_OPENED without waking AI",
+                    issue_num,
+                    int(pr_num),
+                    head_sha[:8],
+                )
+                continue
+
         if dry_run:
             log.info("[DryRun] Would resume decision-approved issue #%d", issue_num)
             continue
@@ -710,7 +799,27 @@ def scan_open_prs(
             continue
 
         # 聚合 CI 报错日志与 CodeRabbit 评审详情写入 Worktree，唤醒原会话复用 Cache 修复
-        ci_log_md = fetch_failed_check_logs(cfg.repo_root, failed_checks) if failed_checks else "无 CI 失败项。"
+        skip_key = (issue_num, head_sha)
+        if failed_checks:
+            fetched_logs = fetch_failed_check_logs(cfg.repo_root, failed_checks)
+            if not fetched_logs.ok:
+                consecutive = _log_fetch_skip_streaks.get(skip_key, 0) + 1
+                _log_fetch_skip_streaks[skip_key] = consecutive
+                log.warning(
+                    "PR #%d (SHA %s) CI failure logs unavailable "
+                    "(consecutive skipped ticks=%d): %s; skipping this fix round "
+                    "(no feedback file, no fix round consumed, no comment)",
+                    pr_num,
+                    head_sha[:8],
+                    consecutive,
+                    "; ".join(fetched_logs.errors) or "unknown error",
+                )
+                continue
+            _log_fetch_skip_streaks.pop(skip_key, None)
+            ci_log_md = fetched_logs.markdown
+        else:
+            _log_fetch_skip_streaks.pop(skip_key, None)
+            ci_log_md = "无 CI 失败项。"
         review_md = "\n\n".join(feedback_items) if feedback_items else "无未解决的评审意见。"
         aggregated_md = (
             f"# PR #{pr_num} Feedback (Commit `{head_sha}` - Fix Round {next_round})\n\n"
