@@ -206,7 +206,10 @@ path = "/home/ylin/dev/repo-b"
 claimd daemon --multi          # one process, one global worker budget
 claimd status --all            # per-repo tables + totals
 claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...], "totals": {...}}
+claimd ui --all                # zero-dependency read-only live dashboard on http://127.0.0.1:8787
 ```
+
+For a single repository, run `claimd ui` (pass `--host`, `--port`, `--open`, or `--manifest` as needed). On remote servers, keep the default loopback bind (`127.0.0.1:8787`) and forward locally via `ssh -L 8787:127.0.0.1:8787 <host>`. The dashboard is strictly read-only, works offline, and streams per-repo daemon logs and per-issue worker logs over SSE alongside live task phases.
 
 Each repository still uses its own `.claimd.toml`, `state.db`, and worktree root; `max_workers` stays the per-repo cap while `max_total_workers` bounds the total spawned by the supervisor. A tick that fails in one repository is logged and never stops the others. Existing single-repo commands (`claimd daemon`, `claimd status`) are unchanged.
 

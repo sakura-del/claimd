@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS issue_tasks (
     fix_rounds          INTEGER NOT NULL DEFAULT 0,
     total_cost_usd      REAL NOT NULL DEFAULT 0.0,   -- 该 Issue 累计 claude 成本（USD）
     total_turns         INTEGER NOT NULL DEFAULT 0,  -- 该 Issue 累计 claude 轮次
+    phase               TEXT NOT NULL DEFAULT '',
+    phase_detail        TEXT NOT NULL DEFAULT '',
+    phase_updated_at    INTEGER,
     allow_flags         TEXT NOT NULL DEFAULT '[]',
     claimed_at          INTEGER NOT NULL,
     warned_at           INTEGER,
@@ -82,6 +85,9 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
         "total_turns": (
             "ALTER TABLE issue_tasks ADD COLUMN total_turns INTEGER NOT NULL DEFAULT 0"
         ),
+        "phase": "ALTER TABLE issue_tasks ADD COLUMN phase TEXT NOT NULL DEFAULT ''",
+        "phase_detail": "ALTER TABLE issue_tasks ADD COLUMN phase_detail TEXT NOT NULL DEFAULT ''",
+        "phase_updated_at": "ALTER TABLE issue_tasks ADD COLUMN phase_updated_at INTEGER",
     }
     for column, ddl in migrations.items():
         if column not in cols:
@@ -263,6 +269,9 @@ class TaskStore:
                     green_notified_sha = NULL,
                     worker_slot = 0,
                     fix_rounds = 0,
+                    phase = '',
+                    phase_detail = '',
+                    phase_updated_at = NULL,
                     allow_flags = excluded.allow_flags,
                     claimed_at = excluded.claimed_at,
                     warned_at = NULL,
@@ -304,6 +313,15 @@ class TaskStore:
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [issue_number]
         self.conn.execute(f"UPDATE issue_tasks SET {cols} WHERE issue_number = ?", vals)
+
+    def set_phase(self, issue_number: int, phase: str, detail: str = "") -> None:
+        now = int(time.time())
+        self.conn.execute(
+            "UPDATE issue_tasks "
+            "SET phase = ?, phase_detail = ?, phase_updated_at = ?, updated_at = ? "
+            "WHERE issue_number = ?",
+            (phase, detail, now, now, issue_number),
+        )
 
     def record_worker_failure(self, issue_number: int, epoch: int) -> None:
         self.conn.execute(
@@ -349,6 +367,13 @@ class TaskStore:
             "SELECT * FROM pr_triages WHERE pr_number = ?", (int(pr_number),)
         ).fetchone()
         return dict(row) if row else None
+
+    def list_recent_pr_triages(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM pr_triages ORDER BY triaged_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def record_pr_triage(
         self,

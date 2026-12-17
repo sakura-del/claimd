@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Callable, TextIO
 
@@ -357,9 +358,13 @@ def _status_daemon(
 
 
 def _status_task(row) -> dict[str, object]:
+    keys = set(row.keys())
     return {
         "issue_number": row["issue_number"],
         "status": row["status"],
+        "phase": row["phase"] if "phase" in keys else "",
+        "phase_detail": row["phase_detail"] if "phase_detail" in keys else "",
+        "phase_updated_at": row["phase_updated_at"] if "phase_updated_at" in keys else None,
         "pr_number": row["pr_number"],
         "epoch": row["epoch"],
         "updated_at": row["updated_at"],
@@ -885,6 +890,50 @@ def command_logs(args: argparse.Namespace) -> int:
     )
 
 
+def command_ui(args: argparse.Namespace) -> int:
+    from .ui import DashboardState, create_ui_server
+
+    if args.port < 0 or args.port > 65535:
+        print(f"[FAIL] --port must be between 0 and 65535, got {args.port}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "all", False):
+        try:
+            state = DashboardState.from_manifest(getattr(args, "manifest", None))
+        except MultiRepoError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 2
+    else:
+        state = DashboardState.from_single_repo(args.repo)
+
+    server = create_ui_server(state, host=args.host, port=args.port)
+    bound_host, bound_port = server.server_address[:2]
+    display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "::", "") else bound_host
+    url = f"http://{display_host}:{bound_port}/"
+    print(f"claimd ui listening on {url} (read-only; Ctrl+C to stop)", flush=True)
+    if getattr(args, "open", False):
+        webbrowser.open(url)
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, request_stop)
+            except (ValueError, OSError):
+                pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop_event.set()
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="claimd", description="Deterministic, human-safe GitHub Issue-to-PR daemon")
     parser.add_argument("--version", action="version", version=f"claimd {__version__}")
@@ -930,6 +979,14 @@ def build_parser() -> argparse.ArgumentParser:
     logs.add_argument("--tail", "-n", type=int, default=100, help="number of trailing lines to show (default: 100)")
     logs.add_argument("--follow", "-f", action="store_true", help="stream new log lines as they are appended")
     logs.set_defaults(handler=command_logs)
+
+    ui = sub.add_parser("ui", help="start zero-dependency read-only web dashboard")
+    ui.add_argument("--all", action="store_true", help="display all repositories from the multi-repo manifest")
+    ui.add_argument("--manifest", help="path to repos.toml (default: ~/.config/claimd/repos.toml)")
+    ui.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    ui.add_argument("--port", type=int, default=8787, help="bind port (default: 8787)")
+    ui.add_argument("--open", action="store_true", help="open dashboard URL in the default browser")
+    ui.set_defaults(handler=command_ui)
     return parser
 
 

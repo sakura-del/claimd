@@ -140,7 +140,8 @@ class StatusJsonTests(unittest.TestCase):
             self.assertEqual(
                 set(entry),
                 {
-                    "issue_number", "status", "pr_number", "epoch", "updated_at",
+                    "issue_number", "status", "phase", "phase_detail", "phase_updated_at",
+                    "pr_number", "epoch", "updated_at",
                     "total_cost_usd", "total_turns", "task_provider",
                 },
             )
