@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from claimd import daemon, worker
 from claimd.config import load_config
 from claimd.db import TaskStore
+from claimd.gh_client import FailedCheckLogs, FailedRunLog
 
 
 def _open_pr_info(head_sha: str, *, failed: bool = False) -> dict:
@@ -118,7 +119,11 @@ class DaemonCollabTests(unittest.TestCase):
                 patch.object(daemon, "spawn_worker") as spawn, \
                 patch.object(daemon, "set_issue_status_label"), \
                 patch.object(daemon, "run_gh"), \
-                patch.object(daemon, "fetch_failed_check_logs", return_value="log"), \
+                patch.object(
+                    daemon,
+                    "fetch_failed_check_logs",
+                    return_value=FailedCheckLogs(ok=True, markdown="log"),
+                ), \
                 patch.object(daemon, "post_fsm_comment",
                              side_effect=lambda *a, **k: comments.append(a[2])):
             daemon.scan_open_prs(self.cfg, self.store)
@@ -669,7 +674,11 @@ class PrFixObservabilityAndSafetyTests(unittest.TestCase):
             daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
         ), patch.object(daemon, "pause_for_human_takeover", return_value=False), patch.object(
             daemon, "inspect_pr_status", return_value=pr_info
-        ), patch.object(daemon, "fetch_failed_check_logs", return_value="FAIL LOG"), patch.object(
+        ), patch.object(
+            daemon,
+            "fetch_failed_check_logs",
+            return_value=FailedCheckLogs(ok=True, markdown="FAIL LOG"),
+        ), patch.object(
             daemon, "spawn_worker"
         ) as spawn, patch.object(daemon, "set_issue_status_label"), patch.object(
             daemon, "run_gh"
@@ -830,7 +839,11 @@ class PrFixObservabilityAndSafetyTests(unittest.TestCase):
             daemon, "get_issue_detail", return_value={"state": "OPEN", "assignees": [], "labels": []}
         ), patch.object(daemon, "pause_for_human_takeover", return_value=False), patch.object(
             daemon, "inspect_pr_status", return_value=pr_info
-        ), patch.object(daemon, "fetch_failed_check_logs", return_value="LOG"), patch.object(
+        ), patch.object(
+            daemon,
+            "fetch_failed_check_logs",
+            return_value=FailedCheckLogs(ok=True, markdown="LOG"),
+        ), patch.object(
             daemon, "spawn_worker"
         ) as spawn_pr, patch.object(daemon, "set_issue_status_label"), patch.object(
             daemon, "post_fsm_comment"
@@ -854,14 +867,291 @@ class PrFixObservabilityAndSafetyTests(unittest.TestCase):
         assert task is not None
         self.assertEqual(task["status"], "NEEDS_DECISION")
 
-    def test_empty_failed_run_log_produces_actionable_placeholder(self) -> None:
+    def test_unavailable_failed_run_log_marks_result_unavailable(self) -> None:
         failed = [{"name": "ci", "url": "https://github.com/o/r/actions/runs/123/job/456"}]
-        with patch("claimd.gh_client.fetch_failed_run_tail", return_value=("fp", "")) as fetch:
-            text = daemon.fetch_failed_check_logs(self.cfg.repo_root, failed)
+        with patch(
+            "claimd.gh_client.fetch_failed_run_tail",
+            return_value=FailedRunLog(ok=False, error="TLS handshake timeout"),
+        ) as fetch:
+            result = daemon.fetch_failed_check_logs(self.cfg.repo_root, failed)
         fetch.assert_called_once()
-        self.assertIn("未能获取失败日志", text)
-        self.assertIn("https://github.com/o/r/actions/runs/123/job/456", text)
-        self.assertNotIn("```\n\n```", text)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.markdown, "")
+        self.assertIn("TLS handshake timeout", result.errors[0])
+        self.assertNotIn("```", result.markdown)
+
+
+class CiLogGuardAndDecisionRecoveryTests(unittest.TestCase):
+    """Regression coverage for CI-log guards and green decision recovery."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cfg = load_config(self.root, env={})
+        self.cfg.ensure_dirs()
+        self.store = TaskStore(self.cfg.db_path)
+        daemon.reset_log_fetch_skip_streaks()
+
+    def tearDown(self) -> None:
+        daemon.reset_log_fetch_skip_streaks()
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _pr_task(self, issue_num: int, worktree: Path, pr_number: int) -> None:
+        claimed = self.store.try_claim_issue(issue_num, self.root / "wts", [], 5400)
+        assert claimed is not None
+        worktree.mkdir(parents=True, exist_ok=True)
+        self.store.update_fields(
+            issue_num,
+            status="PR_OPENED",
+            pr_number=pr_number,
+            worktree_path=str(worktree),
+            branch_name=f"agent/issue-{issue_num}",
+            worker_pgid=None,
+        )
+
+    def _decision_task(
+        self, issue_num: int, worktree: Path, pr_number: int
+    ) -> dict:
+        claimed = self.store.try_claim_issue(issue_num, self.root / "wts", [], 5400)
+        assert claimed is not None
+        worktree.mkdir(parents=True, exist_ok=True)
+        self.store.update_fields(
+            issue_num,
+            status="NEEDS_DECISION",
+            pr_number=pr_number,
+            worktree_path=str(worktree),
+            branch_name=f"agent/issue-{issue_num}",
+            worker_pgid=None,
+            fix_rounds=2,
+            last_handled_sha="old-sha",
+            green_notified_sha=None,
+        )
+        task = self.store.get_task(issue_num)
+        assert task is not None
+        return task
+
+    def test_log_fetch_failure_skips_round_then_recovers(self) -> None:
+        wt = self.root / "wt106"
+        self._pr_task(106, wt, 506)
+        pr_info = _open_pr_info("abc123def", failed=True)
+        pr_info["actionable_feedback"] = ["File `a.py:1`: unresolved"]
+        comments: list[tuple[str, dict]] = []
+        errors = ("check `ci` (run 123): net/http: TLS handshake timeout",)
+        with patch.object(
+            daemon,
+            "get_issue_detail",
+            return_value={"state": "OPEN", "assignees": [], "labels": []},
+        ), patch.object(
+            daemon, "pause_for_human_takeover", return_value=False
+        ), patch.object(
+            daemon, "inspect_pr_status", return_value=pr_info
+        ), patch.object(
+            daemon,
+            "fetch_failed_check_logs",
+            side_effect=[
+                FailedCheckLogs(ok=False, errors=errors),
+                FailedCheckLogs(ok=False, errors=errors),
+                FailedCheckLogs(ok=True, markdown="actual failure log"),
+            ],
+        ) as fetch, patch.object(daemon, "spawn_worker") as spawn, patch.object(
+            daemon, "set_issue_status_label"
+        ), patch.object(
+            daemon,
+            "post_fsm_comment",
+            side_effect=lambda *a, **k: comments.append((a[2], a[3])),
+        ):
+            with self.assertLogs("claimd.l0", level="WARNING") as logs:
+                daemon.scan_open_prs(self.cfg, self.store)
+                daemon.scan_open_prs(self.cfg, self.store)
+
+            spawn.assert_not_called()
+            task = self.store.get_task(106)
+            assert task is not None
+            self.assertEqual(task["status"], "PR_OPENED")
+            self.assertEqual(task["fix_rounds"], 0)
+            self.assertIsNone(task["last_handled_sha"])
+            self.assertFalse((wt / ".claimd-feedback.md").exists())
+            self.assertEqual(comments, [])
+            self.assertTrue(
+                any("consecutive skipped ticks=1" in line for line in logs.output)
+            )
+            self.assertTrue(
+                any("consecutive skipped ticks=2" in line for line in logs.output)
+            )
+
+            daemon.scan_open_prs(self.cfg, self.store)
+
+        self.assertEqual(fetch.call_count, 3)
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs["action"], "resume_pr")
+        task = self.store.get_task(106)
+        assert task is not None
+        self.assertEqual(task["fix_rounds"], 1)
+        self.assertEqual(task["last_handled_sha"], "abc123def")
+        feedback = (wt / ".claimd-feedback.md").read_text(encoding="utf-8")
+        self.assertIn("actual failure log", feedback)
+        self.assertIn("unresolved", feedback)
+        self.assertNotIn("TLS handshake timeout", feedback)
+        self.assertEqual(
+            [meta.get("event") for _, meta in comments], ["pr_fix_started"]
+        )
+        self.assertEqual(daemon._log_fetch_skip_streaks, {})
+
+    def test_main_ci_log_failure_skips_incident_creation(self) -> None:
+        latest = [
+            {
+                "databaseId": 777,
+                "workflowName": "CI",
+                "conclusion": "failure",
+                "headSha": "a" * 40,
+                "url": "https://example.invalid/run/777",
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        ]
+        with patch.object(
+            daemon, "list_latest_base_runs", return_value=latest
+        ), patch.object(
+            daemon,
+            "fetch_failed_run_tail",
+            return_value=FailedRunLog(ok=False, error="TLS handshake timeout"),
+        ) as fetch, patch.object(daemon, "run_gh") as gh:
+            with self.assertLogs("claimd.l0", level="WARNING") as logs:
+                daemon.scan_main_ci_failures(self.cfg, self.store)
+        fetch.assert_called_once()
+        gh.assert_not_called()
+        count = self.store.conn.execute(
+            "SELECT COUNT(*) AS c FROM ci_incidents"
+        ).fetchone()["c"]
+        self.assertEqual(count, 0)
+        self.assertTrue(
+            any("failure logs unavailable" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any("skipping incident handling" in line for line in logs.output)
+        )
+
+    def test_decision_removed_green_pr_skips_ai_and_posts_ready(self) -> None:
+        object.__setattr__(self.cfg, "maintainers", ["alice"])
+        object.__setattr__(self.cfg, "bot_github_login", "claimd-bot")
+        object.__setattr__(self.cfg, "mark_pr_ready_on_green", True)
+        wt = self.root / "wt107"
+        self._decision_task(107, wt, 588)
+        detail = {"state": "OPEN", "assignees": [], "labels": []}
+        pr_info = _open_pr_info("newgreen123")
+        pr_info["is_draft"] = True
+        comments: list[tuple[str, dict]] = []
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon, "inspect_pr_status", return_value=pr_info
+        ) as inspect, patch.object(daemon, "spawn_worker") as spawn, patch.object(
+            daemon, "set_issue_status_label"
+        ) as set_label, patch.object(
+            daemon, "run_gh"
+        ) as gh, patch.object(
+            daemon, "request_pr_reviewers"
+        ) as reviewers, patch.object(
+            daemon,
+            "post_fsm_comment",
+            side_effect=lambda *a, **k: comments.append((a[2], a[3])),
+        ):
+            daemon.scan_needs_decision(self.cfg, self.store)
+            task = self.store.get_task(107)
+            assert task is not None
+            self.assertEqual(task["status"], "PR_OPENED")
+            self.assertEqual(task["fix_rounds"], 0)
+            self.assertIsNone(task["last_handled_sha"])
+            self.assertIsNone(task["green_notified_sha"])
+            self.assertIsNone(task["worker_pgid"])
+            spawn.assert_not_called()
+            self.assertEqual(
+                [meta.get("event") for _, meta in comments],
+                ["decision_resumed_green"],
+            )
+            self.assertEqual(
+                set_label.call_args.args[:3],
+                (self.cfg.repo_root, 107, "status:pr-opened"),
+            )
+
+            daemon.scan_open_prs(self.cfg, self.store)
+
+        spawn.assert_not_called()
+        self.assertEqual(inspect.call_count, 2)
+        task = self.store.get_task(107)
+        assert task is not None
+        self.assertEqual(task["status"], "PR_OPENED")
+        self.assertEqual(task["fix_rounds"], 0)
+        self.assertEqual(task["last_handled_sha"], "newgreen123")
+        self.assertEqual(task["green_notified_sha"], "newgreen123")
+        events = [meta.get("event") for _, meta in comments]
+        self.assertEqual(
+            events, ["decision_resumed_green", "ready_for_human_merge"]
+        )
+        reviewers.assert_called_once_with(
+            self.cfg.repo_root, 588, ["alice"], "claimd-bot"
+        )
+        gh.assert_any_call(["pr", "ready", "588"], cwd=self.cfg.repo_root, check=False)
+        self.assertTrue(wt.exists())
+
+    def test_decision_removed_non_green_pr_keeps_resume_decision_path(self) -> None:
+        wt = self.root / "wt108"
+        self._decision_task(108, wt, 590)
+        detail = {"state": "OPEN", "assignees": [], "labels": []}
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon,
+            "inspect_pr_status",
+            return_value=_open_pr_info("redsha", failed=True),
+        ), patch.object(daemon, "spawn_worker") as spawn, patch.object(
+            daemon, "set_issue_status_label"
+        ), patch.object(daemon, "post_fsm_comment"):
+            daemon.scan_needs_decision(self.cfg, self.store)
+        spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs["action"], "resume_decision")
+        task = self.store.get_task(108)
+        assert task is not None
+        self.assertEqual(task["status"], "CLAIMED")
+        self.assertEqual(task["fix_rounds"], 0)
+
+    def test_decision_removed_keeps_waiting_when_pr_status_unavailable(self) -> None:
+        wt = self.root / "wt109"
+        self._decision_task(109, wt, 591)
+        detail = {"state": "OPEN", "assignees": [], "labels": []}
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon,
+            "inspect_pr_status",
+            side_effect=RuntimeError("TLS handshake timeout"),
+        ), patch.object(daemon, "spawn_worker") as spawn, patch.object(
+            daemon, "set_issue_status_label"
+        ), patch.object(daemon, "post_fsm_comment"):
+            with self.assertLogs("claimd.l0", level="WARNING") as logs:
+                daemon.scan_needs_decision(self.cfg, self.store)
+        spawn.assert_not_called()
+        task = self.store.get_task(109)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        self.assertEqual(task["fix_rounds"], 2)
+        self.assertTrue(
+            any("keeping NEEDS_DECISION for retry" in line for line in logs.output)
+        )
+
+    def test_decision_removed_green_pr_dry_run_does_not_write(self) -> None:
+        wt = self.root / "wt110"
+        self._decision_task(110, wt, 592)
+        detail = {"state": "OPEN", "assignees": [], "labels": []}
+        with patch.object(daemon, "get_issue_detail", return_value=detail), patch.object(
+            daemon, "inspect_pr_status", return_value=_open_pr_info("greensha")
+        ) as inspect, patch.object(daemon, "spawn_worker") as spawn, patch.object(
+            daemon, "set_issue_status_label"
+        ) as set_label, patch.object(daemon, "post_fsm_comment") as comment:
+            daemon.scan_needs_decision(self.cfg, self.store, dry_run=True)
+        inspect.assert_called_once()
+        spawn.assert_not_called()
+        set_label.assert_not_called()
+        comment.assert_not_called()
+        task = self.store.get_task(110)
+        assert task is not None
+        self.assertEqual(task["status"], "NEEDS_DECISION")
+        self.assertEqual(task["fix_rounds"], 2)
+        self.assertEqual(task["last_handled_sha"], "old-sha")
 
 
 if __name__ == "__main__":

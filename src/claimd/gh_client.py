@@ -1,12 +1,15 @@
 from __future__ import annotations
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -66,17 +69,203 @@ TRIAGE_VERDICT_LABELS = {
     "NEEDS_DECISION": "triage:needs-decision",
 }
 
+log = logging.getLogger("claimd.gh_client")
 
-def run_gh(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["gh", *args],
-        cwd=cwd,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        check=check,
+# gh 的只读查询与收敛式写入可以安全重试；评论、建单、建 PR 不属于幂等操作。
+# 未识别的命令默认不重试，避免未来新增写操作被意外重放。
+GH_MAX_ATTEMPTS = 3
+GH_RETRY_BASE_DELAY_SEC = 1.0
+GH_LOG_FETCH_TIMEOUT_SEC = 60.0
+_GH_TRANSIENT_MARKERS = (
+    "tls handshake timeout",
+    "unexpected eof",
+    "connection reset",
+    "i/o timeout",
+    "client.timeout exceeded",
+    "timeout awaiting",
+    "context deadline exceeded",
+    "use of closed network connection",
+)
+_GH_READONLY_COMMANDS = frozenset(
+    {
+        ("auth", "token"),
+        ("repo", "view"),
+        ("issue", "view"),
+        ("issue", "list"),
+        ("pr", "view"),
+        ("pr", "list"),
+        ("pr", "diff"),
+        ("run", "view"),
+        ("run", "list"),
+    }
+)
+_GH_IDEMPOTENT_WRITE_COMMANDS = frozenset(
+    {
+        ("issue", "edit"),
+        ("pr", "edit"),
+        ("pr", "ready"),
+    }
+)
+
+
+def _gh_command_label(args: list[str]) -> str:
+    """Short, non-sensitive command label for diagnostics (never include payloads)."""
+    if len(args) >= 2:
+        return f"{args[0]} {args[1]}"
+    return args[0] if args else "gh"
+
+
+def _gh_args_retry_safe(args: list[str]) -> bool:
+    if not args:
+        return False
+    first = args[0].lower()
+    second = args[1].lower() if len(args) > 1 else ""
+    if first == "api":
+        if second == "graphql":
+            query_text = " ".join(args[2:]).lower()
+            return "query" in query_text and "mutation" not in query_text
+        if second == "user":
+            return True
+        return (
+            second.startswith("repos/")
+            and "/pulls/" in second
+            and "/files" in second
+        )
+    if (first, second) in _GH_READONLY_COMMANDS:
+        return True
+    if (first, second) in _GH_IDEMPOTENT_WRITE_COMMANDS:
+        return True
+    if (first, second) == ("label", "create"):
+        return "--force" in args
+    return False
+
+
+def _is_transient_gh_failure(stderr: str) -> bool:
+    text = (stderr or "").lower()
+    if any(marker in text for marker in _GH_TRANSIENT_MARKERS):
+        return True
+    # Go 的 net/http 常直接输出 `...: EOF`（未必带 unexpected 前缀）。
+    return bool(re.search(r"\beof\b", text))
+
+
+def _sanitize_gh_error(stderr: str, limit: int = 400) -> str:
+    text = " ".join((stderr or "").split())
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9_.\-=]+", "Bearer <redacted>", text)
+    text = re.sub(
+        r"(?i)\b(token|authorization|password|secret)\s*[:=]\s*\S+",
+        r"\1=<redacted>",
+        text,
     )
+    text = re.sub(
+        r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b",
+        "<redacted>",
+        text,
+    )
+    return text[:limit]
+
+
+def run_gh(
+    args: list[str],
+    cwd: Path,
+    check: bool = True,
+    *,
+    retry: bool | None = None,
+    timeout_sec: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run gh, retrying transient transport failures for safe commands only.
+
+    Retries are opt-out/in through ``retry``; the default policy retries read-only
+    queries and explicitly idempotent writes at most three attempts in total
+    (one initial attempt plus two retries) with 1s/2s backoff.
+    """
+    retry_allowed = _gh_args_retry_safe(args) if retry is None else retry
+    max_attempts = GH_MAX_ATTEMPTS if retry_allowed else 1
+    label = _gh_command_label(args)
+    command = ["gh", *args]
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            res = subprocess.run(
+                command,
+                cwd=cwd,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            if retry_allowed and attempt < max_attempts:
+                delay = GH_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+                log.warning(
+                    "gh %s timed out after %ss (attempt %d/%d), retrying in %.1fs",
+                    label,
+                    timeout_sec,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            timed_out = subprocess.CompletedProcess(
+                args=command,
+                returncode=124,
+                stdout="",
+                stderr=(
+                    f"command timed out after {timeout_sec}s"
+                    if timeout_sec is not None
+                    else "command timed out"
+                ),
+            )
+            if retry_allowed:
+                log.error(
+                    "gh %s timed out after %d attempt(s): %s",
+                    label,
+                    max_attempts,
+                    timed_out.stderr,
+                )
+            if check:
+                timed_out.check_returncode()
+            return timed_out
+
+        transient = res.returncode != 0 and _is_transient_gh_failure(res.stderr or "")
+        if res.returncode != 0 and transient and retry_allowed and attempt < max_attempts:
+            delay = GH_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+            log.warning(
+                "gh %s transient failure (attempt %d/%d, exit %d): %s; retrying in %.1fs",
+                label,
+                attempt,
+                max_attempts,
+                res.returncode,
+                _sanitize_gh_error(res.stderr or ""),
+                delay,
+            )
+            time.sleep(delay)
+            continue
+
+        if res.returncode != 0 and retry_allowed:
+            if transient:
+                log.error(
+                    "gh %s failed after %d attempts (exit %d): %s",
+                    label,
+                    max_attempts,
+                    res.returncode,
+                    _sanitize_gh_error(res.stderr or ""),
+                )
+            else:
+                log.warning(
+                    "gh %s failed with non-retryable exit %d: %s",
+                    label,
+                    res.returncode,
+                    _sanitize_gh_error(res.stderr or ""),
+                )
+        if check:
+            res.check_returncode()
+        return res
+
+    # Unreachable: the loop always returns or raises.
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------------------
@@ -660,9 +849,38 @@ def list_latest_base_runs(
     return json.loads(res.stdout)
 
 
-def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -> tuple[str, str]:
-    res = run_gh(["run", "view", str(run_id), "--log-failed"], cwd=repo_root, check=False)
-    raw = (res.stdout or res.stderr or "").strip()
+@dataclass(frozen=True)
+class FailedRunLog:
+    """Result of fetching a failed Actions run log; never treats CLI errors as log text."""
+
+    ok: bool
+    fingerprint: str = ""
+    tail: str = ""
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class FailedCheckLogs:
+    """Aggregated logs for failed PR checks; ok is False if any log is unavailable."""
+
+    ok: bool
+    markdown: str = ""
+    errors: tuple[str, ...] = ()
+
+
+def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -> FailedRunLog:
+    res = run_gh(
+        ["run", "view", str(run_id), "--log-failed"],
+        cwd=repo_root,
+        check=False,
+        timeout_sec=GH_LOG_FETCH_TIMEOUT_SEC,
+    )
+    if res.returncode != 0:
+        error = _sanitize_gh_error(res.stderr or "") or f"gh exited with status {res.returncode}"
+        return FailedRunLog(ok=False, error=error)
+    raw = (res.stdout or "").strip()
+    if not raw:
+        return FailedRunLog(ok=False, error="gh run view returned no failure log output")
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     # 提取稳定指纹：去除时间戳与动态内存地址
     sig_lines = []
@@ -673,7 +891,7 @@ def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -
     sig_source = "\n".join(sig_lines) or f"run-{run_id}"
     fp = hashlib.sha256(sig_source.encode("utf-8")).hexdigest()[:12]
     tail = "\n".join(lines[-80:])[-max_chars:]
-    return fp, tail
+    return FailedRunLog(ok=True, fingerprint=fp, tail=tail)
 
 
 def count_open_ci_issues(repo_root: Path) -> int:
@@ -885,25 +1103,27 @@ def inspect_pr_status(
     }
 
 
-def fetch_failed_check_logs(repo_root: Path, failed_checks: list[dict[str, str]]) -> str:
-    """从 detailsUrl 中提取 GitHub Actions run_id 并拉取失败日志尾部"""
+def fetch_failed_check_logs(repo_root: Path, failed_checks: list[dict[str, str]]) -> FailedCheckLogs:
+    """拉取全部失败检查的日志；任一检查没有有效日志即整轮不可用。"""
     chunks: list[str] = []
     seen_runs: set[str] = set()
     for chk in failed_checks:
+        name = chk.get("name") or "check"
         url = chk.get("url", "")
         m = re.search(r"/actions/runs/(\d+)", url)
-        if m and m.group(1) not in seen_runs:
-            run_id = m.group(1)
-            seen_runs.add(run_id)
-            _, tail = fetch_failed_run_tail(repo_root, int(run_id), max_chars=3500)
-            if tail.strip():
-                chunks.append(f"### Failed Check `{chk['name']}` (Run {run_id})\n```\n{tail}\n```")
-            else:
-                chunks.append(
-                    f"### Failed Check `{chk['name']}` (Run {run_id})\n"
-                    "未能获取失败日志（日志为空、已过期或作业尚未启动，例如 STARTUP_FAILURE）。\n"
-                    f"Run URL: {url or '不可用'}"
-                )
-        else:
-            chunks.append(f"### Failed Check `{chk['name']}`\nURL: {url}")
-    return "\n\n".join(chunks)
+        if not m:
+            error = f"check `{name}` has no GitHub Actions run id (url={url or 'missing'})"
+            return FailedCheckLogs(ok=False, errors=(error,))
+
+        run_id = m.group(1)
+        if run_id in seen_runs:
+            chunks.append(f"### Failed Check `{name}`\nURL: {url}")
+            continue
+
+        seen_runs.add(run_id)
+        fetched = fetch_failed_run_tail(repo_root, int(run_id), max_chars=3500)
+        if not fetched.ok:
+            error = f"check `{name}` (run {run_id}): {fetched.error or 'no failure log available'}"
+            return FailedCheckLogs(ok=False, errors=(error,))
+        chunks.append(f"### Failed Check `{name}` (Run {run_id})\n```\n{fetched.tail}\n```")
+    return FailedCheckLogs(ok=True, markdown="\n\n".join(chunks))
