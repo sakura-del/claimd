@@ -102,6 +102,7 @@ def prepare_fresh_worktree(
     slot = store.allocate_worker_slot(cfg.max_concurrent_workers) if store is not None else 0
     if store is not None:
         store.update_fields(issue_num, worker_slot=slot)
+        store.set_phase(issue_num, "preparing", f"worktree {branch}")
     for old_wt in cfg.worktree_root.glob(f"issue-{issue_num}-e*"):
         cleanup_worktree(cfg.repo_root, old_wt)
     run_cmd(["git", "fetch", "origin", cfg.base_branch], cwd=cfg.repo_root)
@@ -279,6 +280,7 @@ def pause_for_human_takeover(
         worker_pgid=None,
         needs_decision_at=now,
     )
+    store.set_phase(t["issue_number"], "needs_decision", f"human assignee @{humans[0]}")
     set_issue_status_label(cfg.repo_root, t["issue_number"], "status:needs-decision")
     post_fsm_comment(
         cfg.repo_root,
@@ -331,6 +333,7 @@ def scan_active_leases(
                 kill_worker_pgid(t["worker_pgid"])
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+                store.set_phase(issue_num, "done", "issue closed")
             continue
         if detail.get("state") != "OPEN":
             # 瞬时 gh 故障（网络/鉴权）不应被误判为关闭，跳过本轮即可。
@@ -370,6 +373,7 @@ def scan_active_leases(
                     pgid,
                 )
                 store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
+                store.set_phase(issue_num, "", "stale lease released")
                 if detail.get("state") == "OPEN":
                     set_issue_status_label(cfg.repo_root, issue_num, "status:claim-ready")
                 continue
@@ -475,6 +479,7 @@ def scan_needs_decision(
             if not dry_run:
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+                store.set_phase(issue_num, "done", "issue closed")
             continue
         if detail.get("state") != "OPEN":
             log.warning(
@@ -540,6 +545,7 @@ def scan_needs_decision(
                     # 让同 tick 后面的 scan_open_prs 重新评估该 head 并通知人工。
                     last_handled_sha=None,
                 )
+                store.set_phase(issue_num, "waiting_ci", f"PR #{pr_num} green")
                 set_issue_status_label(cfg.repo_root, issue_num, "status:pr-opened", labels)
                 post_fsm_comment(
                     cfg.repo_root,
@@ -598,6 +604,7 @@ def scan_needs_decision(
                 lease_until=now + cfg.lease_duration_sec,
                 fix_rounds=0,  # 人工拍板后重置 PR 修复熔断计数
             )
+            store.set_phase(issue_num, "preparing", "resuming decision")
             set_issue_status_label(cfg.repo_root, issue_num, "status:claimed", labels)
             post_fsm_comment(
                 cfg.repo_root,
@@ -611,6 +618,7 @@ def scan_needs_decision(
         else:
             # 若本地 Worktree 已被人工清理，则回退至待认领池
             store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
+            store.set_phase(issue_num, "", "worktree missing")
             set_issue_status_label(cfg.repo_root, issue_num, "status:claim-ready", labels)
 
 
@@ -635,6 +643,7 @@ def scan_open_prs(
                 kill_worker_pgid(t["worker_pgid"])
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+                store.set_phase(issue_num, "done", "issue missing")
             continue
         if detail.get("state") not in ("OPEN", "CLOSED"):
             log.warning(
@@ -664,6 +673,7 @@ def scan_open_prs(
                     worker_pgid=None,
                     needs_decision_at=now,
                 )
+                store.set_phase(issue_num, "needs_decision", f"worker crashed (pgid={worker_pgid})")
                 set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
                 post_fsm_comment(
                     cfg.repo_root,
@@ -689,6 +699,7 @@ def scan_open_prs(
             if not dry_run:
                 cleanup_worktree(cfg.repo_root, wt_path)
                 store.update_fields(issue_num, status="CLOSED", worker_pgid=None)
+                store.set_phase(issue_num, "done", f"PR #{pr_num} {pr_info['state'].lower()}")
                 set_issue_status_label(cfg.repo_root, issue_num, None)
             continue
 
@@ -713,6 +724,7 @@ def scan_open_prs(
             log.info("PR #%d (SHA %s) is all green! Ready for human review.", pr_num, head_sha[:8])
             if not dry_run:
                 store.update_fields(issue_num, last_handled_sha=head_sha, green_notified_sha=head_sha)
+                store.set_phase(issue_num, "waiting_ci", f"PR #{pr_num} green")
                 if cfg.mark_pr_ready_on_green and pr_info["is_draft"]:
                     run_gh(["pr", "ready", str(pr_num)], cwd=cfg.repo_root, check=False)
                 if t["green_notified_sha"] != head_sha:
@@ -740,6 +752,7 @@ def scan_open_prs(
                     last_handled_sha=head_sha,
                     needs_decision_at=now,
                 )
+                store.set_phase(issue_num, "needs_decision", f"PR #{pr_num} max fix rounds reached")
                 set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
                 post_fsm_comment(
                     cfg.repo_root,
@@ -787,6 +800,7 @@ def scan_open_prs(
                 last_handled_sha=head_sha,
                 needs_decision_at=now,
             )
+            store.set_phase(issue_num, "needs_decision", f"PR #{pr_num} worktree missing")
             set_issue_status_label(cfg.repo_root, issue_num, "status:needs-decision")
             post_fsm_comment(
                 cfg.repo_root,
@@ -834,6 +848,7 @@ def scan_open_prs(
             last_handled_sha=head_sha,
             lease_until=now + cfg.lease_duration_sec,
         )
+        store.set_phase(issue_num, "fixing_pr", f"round {next_round}/{cfg.max_pr_fix_rounds}")
         reasons: list[str] = []
         if failed_checks:
             names = "、".join(f"`{c.get('name', 'check')}`" for c in failed_checks)
@@ -1003,6 +1018,7 @@ def scan_claimable_issues(
             # Worktree 创建失败（如 git fetch 瞬断）不能把任务空悬到租约超时。
             log.warning("Failed to prepare worktree for issue #%d: %s", issue_num, exc)
             store.update_fields(issue_num, status="RELEASED", worker_pgid=None)
+            store.set_phase(issue_num, "", "worktree prepare failed")
             post_fsm_comment(
                 cfg.repo_root,
                 issue_num,

@@ -206,7 +206,10 @@ path = "/home/ylin/dev/repo-b"
 claimd daemon --multi          # 单进程，共享一个全局 worker 预算
 claimd status --all            # 每个仓库一张表 + 总计
 claimd status --all --json     # {"manifest", "max_total_workers", "repos": [...], "totals": {...}}
+claimd ui --all                # 零依赖只读实时监控面板（默认 http://127.0.0.1:8787）
 ```
+
+单仓库可直接运行 `claimd ui`（支持 `--host`、`--port`、`--open`、`--manifest`）。远端服务器建议保持默认本地回环绑定（`127.0.0.1:8787`），通过 `ssh -L 8787:127.0.0.1:8787 <host>` 转发到本机浏览器访问。面板严格只读、完全离线运行，支持查看细粒度任务阶段并通过 SSE 实时流式查看 daemon 与单 Issue worker 日志。
 
 每个仓库仍使用自己的 `.claimd.toml`、`state.db` 和 worktree 根目录；`max_workers` 依旧是单仓上限，`max_total_workers` 约束 supervisor 的总派生数。某个仓库的 tick 失败只记日志，不会影响其他仓库。原有单仓命令（`claimd daemon`、`claimd status`）行为不变。
 
