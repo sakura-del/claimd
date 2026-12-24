@@ -227,7 +227,6 @@ claimd ui --all                # 零依赖只读实时监控面板（默认 http
 | `allow:ci` | 允许修改 `.github/` 工作流或 Action（`allow:docs` **不能**代替） |
 | `allow:nix` | 开启 Nix 检查时，允许无 hash 更新的 Nix 修改 |
 | `mode:plan` | 只读规划；需与 `status:needs-decision` 一起移除才算批准 |
-| `ci-broken` | 基准分支 CI 失败的确定性指纹事件 |
 
 恢复挂起 Issue：回复拍板结论、添加必要的 `allow:*`、移除 `status:needs-decision`。任何自动状态流转都不会 Merge PR。
 

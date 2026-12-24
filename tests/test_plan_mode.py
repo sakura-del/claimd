@@ -43,7 +43,6 @@ def make_cfg(root: Path, **overrides) -> FakeCfg:
         max_cost_per_issue_usd=0.0,
         max_daily_cost_usd=0.0,
         auto_assign_bot=False,
-        auto_claim_ci_issues=False,
         poll_interval_sec=60,
         fix_rounds=0,
     )

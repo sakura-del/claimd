@@ -402,47 +402,6 @@ class StaleClaimedLeaseTests(unittest.TestCase):
         self.assertEqual(row["status"], "CLAIMED")
 
 
-class CiLatestRunTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
-        self.cfg = load_config(self.root, env={})
-        self.cfg.ensure_dirs()
-        self.store = TaskStore(self.cfg.db_path)
-
-    def tearDown(self) -> None:
-        self.store.close()
-        self._tmp.cleanup()
-
-    def test_older_failure_ignored_when_latest_run_is_green(self) -> None:
-        latest = [
-            {
-                "databaseId": 901,
-                "workflowName": "CI",
-                "conclusion": "success",
-                "headSha": "a" * 40,
-                "url": "https://example.invalid/run/901",
-                "createdAt": "2026-12-11T06:00:00Z",
-            },
-            {
-                "databaseId": 900,
-                "workflowName": "CI",
-                "conclusion": "failure",
-                "headSha": "b" * 40,
-                "url": "https://example.invalid/run/900",
-                "createdAt": "2026-12-11T05:00:00Z",
-            },
-        ]
-        with patch.object(daemon, "list_latest_base_runs", return_value=latest), patch.object(
-            daemon, "fetch_failed_run_tail"
-        ) as tail, patch.object(daemon, "run_gh") as gh:
-            daemon.scan_main_ci_failures(self.cfg, self.store)
-        tail.assert_not_called()
-        gh.assert_not_called()
-        count = self.store.conn.execute("SELECT COUNT(*) AS c FROM ci_incidents").fetchone()["c"]
-        self.assertEqual(count, 0)
-
-
 class DeletedIssueHandlingTests(unittest.TestCase):
     """Deleted tracked issues must not crash a tick; stale rows are marked CLOSED."""
 
@@ -532,9 +491,9 @@ class DeletedIssueHandlingTests(unittest.TestCase):
         self._claimed_task(issue)
         with patch.object(
             daemon, "get_issue_detail", return_value=self._missing_detail(issue)
-        ), patch.object(daemon, "scan_main_ci_failures"), patch.object(
-            daemon, "scan_needs_decision"
-        ), patch.object(daemon, "scan_open_prs"), patch.object(
+        ), patch.object(daemon, "scan_needs_decision"), patch.object(
+            daemon, "scan_open_prs"
+        ), patch.object(
             daemon, "scan_claimable_issues"
         ), patch.object(daemon, "scan_housekeeping"), patch.object(
             daemon, "kill_worker_pgid"
@@ -997,39 +956,6 @@ class CiLogGuardAndDecisionRecoveryTests(unittest.TestCase):
             [meta.get("event") for _, meta in comments], ["pr_fix_started"]
         )
         self.assertEqual(daemon._log_fetch_skip_streaks, {})
-
-    def test_main_ci_log_failure_skips_incident_creation(self) -> None:
-        latest = [
-            {
-                "databaseId": 777,
-                "workflowName": "CI",
-                "conclusion": "failure",
-                "headSha": "a" * 40,
-                "url": "https://example.invalid/run/777",
-                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }
-        ]
-        with patch.object(
-            daemon, "list_latest_base_runs", return_value=latest
-        ), patch.object(
-            daemon,
-            "fetch_failed_run_tail",
-            return_value=FailedRunLog(ok=False, error="TLS handshake timeout"),
-        ) as fetch, patch.object(daemon, "run_gh") as gh:
-            with self.assertLogs("claimd.l0", level="WARNING") as logs:
-                daemon.scan_main_ci_failures(self.cfg, self.store)
-        fetch.assert_called_once()
-        gh.assert_not_called()
-        count = self.store.conn.execute(
-            "SELECT COUNT(*) AS c FROM ci_incidents"
-        ).fetchone()["c"]
-        self.assertEqual(count, 0)
-        self.assertTrue(
-            any("failure logs unavailable" in line for line in logs.output)
-        )
-        self.assertTrue(
-            any("skipping incident handling" in line for line in logs.output)
-        )
 
     def test_decision_removed_green_pr_skips_ai_and_posts_ready(self) -> None:
         object.__setattr__(self.cfg, "maintainers", ["alice"])

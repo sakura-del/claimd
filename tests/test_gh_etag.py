@@ -104,83 +104,6 @@ class EtagPollingTests(unittest.TestCase):
 
         self.assertEqual([item["number"] for item in items], [7])
 
-    def test_ci_failure_runs_are_mapped_from_rest(self) -> None:
-        payload = {
-            "workflow_runs": [
-                {
-                    "id": 11,
-                    "name": "CI",
-                    "head_sha": "abc123",
-                    "html_url": "https://example.invalid/run",
-                    "created_at": "2026-12-14T00:00:00Z",
-                }
-            ]
-        }
-        urlopen = MagicMock(side_effect=[_FakeResponse(200, payload, etag='"e"')])
-        token, slug, call = self._patched(urlopen)
-        with token, slug, call:
-            runs = gh_client.list_failed_base_runs(Path("repo"))
-
-        self.assertEqual(
-            runs,
-            [
-                {
-                    "databaseId": 11,
-                    "workflowName": "CI",
-                    "headSha": "abc123",
-                    "url": "https://example.invalid/run",
-                    "createdAt": "2026-12-14T00:00:00Z",
-                }
-            ],
-        )
-
-    def test_ci_issue_count_cached(self) -> None:
-        urlopen = MagicMock(
-            side_effect=[_FakeResponse(200, _REST_ISSUES, etag='"e"'), _FakeResponse(304)]
-        )
-        token, slug, call = self._patched(urlopen)
-        with token, slug, call:
-            first = gh_client.count_open_ci_issues(Path("repo"))
-            second = gh_client.count_open_ci_issues(Path("repo"))
-
-        self.assertEqual((first, second), (1, 1))
-        self.assertEqual(urlopen.call_count, 2)
-
-    def test_latest_completed_runs_are_mapped_from_rest(self) -> None:
-        payload = {
-            "workflow_runs": [
-                {
-                    "id": 21,
-                    "name": "CI",
-                    "conclusion": "success",
-                    "head_sha": "abc",
-                    "html_url": "https://example.invalid/21",
-                    "created_at": "2026-12-14T00:00:00Z",
-                },
-                {
-                    "id": 20,
-                    "name": "Release",
-                    "conclusion": "failure",
-                    "head_sha": "def",
-                    "html_url": "https://example.invalid/20",
-                    "created_at": "2026-12-13T00:00:00Z",
-                },
-            ]
-        }
-        urlopen = MagicMock(side_effect=[_FakeResponse(200, payload, etag='"runs"')])
-        token, slug, call = self._patched(urlopen)
-        with token, slug, call:
-            runs = gh_client.list_latest_base_runs(Path("repo"))
-
-        self.assertEqual(
-            [(run["databaseId"], run["conclusion"]) for run in runs],
-            [(21, "success"), (20, "failure")],
-        )
-        request = urlopen.call_args.args[0]
-        self.assertIn("/actions/runs", request.full_url)
-        self.assertIn("status=completed", request.full_url)
-        self.assertIn("per_page=20", request.full_url)
-
     def test_401_evicts_cached_token(self) -> None:
         error_401 = urllib.error.HTTPError(
             "https://api.github.com/x", 401, "bad credentials", None, None
@@ -190,9 +113,9 @@ class EtagPollingTests(unittest.TestCase):
         with patch.object(gh_client, "_repo_slug", return_value=("owner", "repo")), \
                 patch.object(gh_client.urllib.request, "urlopen", urlopen), \
                 patch.object(gh_client, "run_gh", return_value=_gh_result("[]")):
-            runs = gh_client.list_latest_base_runs(Path("repo"))
+            items = gh_client.list_claim_ready_issues(Path("repo"))
 
-        self.assertEqual(runs, [])
+        self.assertEqual(items, [])
         self.assertNotIn("token", gh_client._HTTP_TOKEN)
 
 

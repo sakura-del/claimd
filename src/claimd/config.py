@@ -52,8 +52,6 @@ class Config:
     branch_prefix: str = "agent/issue-"
     bot_github_login: str = ""
     review_bots: list[str] = field(default_factory=lambda: ["coderabbitai"])
-    auto_claim_ci_issues: bool = False
-    max_open_ci_issues: int = 3
     mark_pr_ready_on_green: bool = False
     trusted_users: list[str] = field(default_factory=list)
     auto_assign_bot: bool = False
@@ -81,7 +79,6 @@ class Config:
     log_file: Path | None = None
     log_max_bytes: int = 10 * 1024 * 1024
     log_backup_count: int = 5
-    ci_lookback_hours: int = 72
     max_cost_per_issue_usd: float = 0.0
     max_daily_cost_usd: float = 0.0
 
@@ -190,8 +187,6 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_BRANCH_PREFIX": ("branch_prefix", "str"),
     "CLAIMD_BOT_LOGIN": ("bot_github_login", "str"),
     "CLAIMD_REVIEW_BOTS": ("review_bots", "list"),
-    "CLAIMD_AUTO_CLAIM_CI_ISSUES": ("auto_claim_ci_issues", "bool"),
-    "CLAIMD_MAX_OPEN_CI_ISSUES": ("max_open_ci_issues", "int"),
     "CLAIMD_MARK_PR_READY_ON_GREEN": ("mark_pr_ready_on_green", "bool"),
     "CLAIMD_TRUSTED_USERS": ("trusted_users", "list"),
     "CLAIMD_AUTO_ASSIGN_BOT": ("auto_assign_bot", "bool"),
@@ -206,7 +201,6 @@ _ENV_FIELDS: dict[str, tuple[str, str]] = {
     "CLAIMD_TRIAGE_REQUIRE_CI_GREEN": ("triage_require_ci_green", "bool"),
     "CLAIMD_TRIAGE_MAX_COST_PER_PR_USD": ("triage_max_cost_per_pr_usd", "float"),
     "CLAIMD_TRIAGE_NOTIFY_ON": ("triage_notify_on", "list"),
-    "CLAIMD_CI_LOOKBACK_HOURS": ("ci_lookback_hours", "int"),
     "CLAIMD_MAX_COST_PER_ISSUE_USD": ("max_cost_per_issue_usd", "float"),
     "CLAIMD_MAX_DAILY_COST_USD": ("max_daily_cost_usd", "float"),
     "CLAIMD_POLL_INTERVAL": ("poll_interval_sec", "int"),
@@ -268,8 +262,6 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
         "repo": {
             "base_branch": "base_branch", "branch_prefix": "branch_prefix",
             "bot_login": "bot_github_login", "review_bots": "review_bots",
-            "auto_claim_ci_issues": "auto_claim_ci_issues",
-            "max_open_ci_issues": "max_open_ci_issues",
             "mark_pr_ready_on_green": "mark_pr_ready_on_green",
             "trusted_users": "trusted_users",
             "auto_assign_bot": "auto_assign_bot",
@@ -283,7 +275,6 @@ def load_config(repo_root: str | Path | None = None, env: Mapping[str, str] | No
             "log_file": "log_file",
             "log_max_bytes": "log_max_bytes",
             "log_backup_count": "log_backup_count",
-            "ci_lookback_hours": "ci_lookback_hours",
             "max_cost_per_issue_usd": "max_cost_per_issue_usd",
             "max_daily_cost_usd": "max_daily_cost_usd",
             "max_pr_fix_rounds": "max_pr_fix_rounds",
