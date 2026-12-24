@@ -31,8 +31,6 @@ base_branch = "main"
 branch_prefix = "agent/issue-"
 bot_login = ""  # Independent machine user; empty = treat every assignee as human.
 review_bots = ["coderabbitai"]
-auto_claim_ci_issues = false
-max_open_ci_issues = 3
 mark_pr_ready_on_green = false
 auto_assign_bot = false  # Assign claimed issues to bot_login (proves automation ownership).
 maintainers = []  # Reviewers requested on green PRs; cc'd on escalations.
@@ -44,7 +42,6 @@ max_workers = 2
 lease_duration_sec = 5400
 grace_duration_sec = 1800
 pr_debounce_sec = 240
-ci_lookback_hours = 72
 max_pr_fix_rounds = 3
 max_failed_attempts = 3
 failure_window_hours = 6
@@ -171,7 +168,7 @@ def command_init(args: argparse.Namespace) -> int:
 
     if args.init_labels:
         ensure_labels(cfg.repo_root)
-        print("[OK] GitHub status/allow/ci-broken labels initialized")
+        print("[OK] GitHub status/allow labels initialized")
 
     if args.with_templates:
         owner_repo = ""

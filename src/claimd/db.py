@@ -39,13 +39,6 @@ CREATE TABLE IF NOT EXISTS issue_tasks (
     updated_at          INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS ci_incidents (
-    fingerprint         TEXT PRIMARY KEY,
-    issue_number        INTEGER NOT NULL,
-    last_run_id         INTEGER NOT NULL,
-    created_at          INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS worker_failures (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     issue_number        INTEGER NOT NULL,

@@ -227,7 +227,6 @@ Each repository still uses its own `.claimd.toml`, `state.db`, and worktree root
 | `allow:ci` | Permit `.github/` workflow or action changes (`allow:docs` does **not** cover them) |
 | `allow:nix` | Permit a Nix change without a hash update when `nix_hash_check` is enabled |
 | `mode:plan` | Read-only planning pass; approving requires removing it together with `status:needs-decision` |
-| `ci-broken` | Deterministic base-branch CI incident fingerprint |
 
 To resume a suspended issue, reply with the decision, add the required `allow:*` labels, and remove `status:needs-decision`. No automatic transition merges a PR.
 

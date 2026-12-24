@@ -140,7 +140,8 @@ class ConfigAndGateTests(unittest.TestCase):
             repo = Path(tmp)
             (repo / ".claimd.toml").write_text(
                 "[repo]\ntrusted_users=[\"alice\"]\nauto_assign_bot=true\nmaintainers=[\"@bob\"]\n"
-                "[daemon]\nci_lookback_hours=6\n"
+                "auto_claim_ci_issues=false\nmax_open_ci_issues=0\n"
+                "[daemon]\nmax_workers=5\nci_lookback_hours=6\n"
                 "[gates]\nci_protected_paths=[\".github/\", \".ci/\"]\n",
                 encoding="utf-8",
             )
@@ -148,7 +149,11 @@ class ConfigAndGateTests(unittest.TestCase):
             self.assertEqual(cfg.trusted_users, ["alice"])
             self.assertTrue(cfg.auto_assign_bot)
             self.assertEqual(cfg.maintainers, ["@bob"])
-            self.assertEqual(cfg.ci_lookback_hours, 6)
+            self.assertEqual(cfg.max_concurrent_workers, 5)
+            # 已移除的 main CI 自动建单开关仍可能留在旧仓配置里，必须被忽略而不是报错或复活。
+            self.assertFalse(hasattr(cfg, "auto_claim_ci_issues"))
+            self.assertFalse(hasattr(cfg, "max_open_ci_issues"))
+            self.assertFalse(hasattr(cfg, "ci_lookback_hours"))
             self.assertEqual(cfg.ci_protected_paths, [".github/", ".ci/"])
             cfg_env = load_config(
                 repo,

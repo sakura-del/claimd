@@ -39,7 +39,6 @@ REQUIRED_LABELS = {
     "status:released": "BFD4F2",
     "mode:plan": "6E7781",
     "bug": "D73A4A",
-    "ci-broken": "B60205",
     "needs_proposal": "EDEDED",
     "allow:large-diff": "C2E0C6",
     "allow:docs": "C2E0C6",
@@ -773,82 +772,6 @@ def latest_non_bot_comment_ts(
     return latest_ts, latest_body
 
 
-def list_failed_base_runs(repo_root: Path, base_branch: str = "main") -> list[dict[str, Any]]:
-    slug = _repo_slug(repo_root) if _gh_token(repo_root) else None
-    if slug is not None:
-        data = _rest_get(
-            repo_root,
-            f"/repos/{slug[0]}/{slug[1]}/actions/runs"
-            f"?branch={urllib.parse.quote(base_branch)}&status=failure&per_page=5",
-        )
-        if isinstance(data, dict) and isinstance(data.get("workflow_runs"), list):
-            return [
-                {
-                    "databaseId": run.get("id"),
-                    "workflowName": run.get("name") or "",
-                    "headSha": run.get("head_sha") or "",
-                    "url": run.get("html_url") or "",
-                    "createdAt": run.get("created_at") or "",
-                }
-                for run in data["workflow_runs"]
-            ]
-    res = run_gh(
-        [
-            "run", "list",
-            "--branch", base_branch,
-            "--status", "failure",
-            "--limit", "5",
-            "--json", "databaseId,workflowName,headSha,url,createdAt",
-        ],
-        cwd=repo_root,
-        check=False,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-    return json.loads(res.stdout)
-
-
-def list_latest_base_runs(
-    repo_root: Path,
-    base_branch: str = "main",
-    limit: int = 20,
-) -> list[dict[str, Any]]:
-    """最近若干条 base 分支 completed run（新→旧），用于判断某 workflow 是否已被更晚的绿跑取代。"""
-    slug = _repo_slug(repo_root) if _gh_token(repo_root) else None
-    if slug is not None:
-        data = _rest_get(
-            repo_root,
-            f"/repos/{slug[0]}/{slug[1]}/actions/runs"
-            f"?branch={urllib.parse.quote(base_branch)}&status=completed&per_page={limit}",
-        )
-        if isinstance(data, dict) and isinstance(data.get("workflow_runs"), list):
-            return [
-                {
-                    "databaseId": run.get("id"),
-                    "workflowName": run.get("name") or "",
-                    "conclusion": run.get("conclusion") or "",
-                    "headSha": run.get("head_sha") or "",
-                    "url": run.get("html_url") or "",
-                    "createdAt": run.get("created_at") or "",
-                }
-                for run in data["workflow_runs"]
-            ]
-    res = run_gh(
-        [
-            "run", "list",
-            "--branch", base_branch,
-            "--status", "completed",
-            "--limit", str(limit),
-            "--json", "databaseId,workflowName,conclusion,headSha,url,createdAt",
-        ],
-        cwd=repo_root,
-        check=False,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-    return json.loads(res.stdout)
-
-
 @dataclass(frozen=True)
 class FailedRunLog:
     """Result of fetching a failed Actions run log; never treats CLI errors as log text."""
@@ -892,20 +815,6 @@ def fetch_failed_run_tail(repo_root: Path, run_id: int, max_chars: int = 4000) -
     fp = hashlib.sha256(sig_source.encode("utf-8")).hexdigest()[:12]
     tail = "\n".join(lines[-80:])[-max_chars:]
     return FailedRunLog(ok=True, fingerprint=fp, tail=tail)
-
-
-def count_open_ci_issues(repo_root: Path) -> int:
-    items = _rest_list_issues(repo_root, "ci-broken", per_page=100)
-    if items is not None:
-        return len(items)
-    res = run_gh(
-        ["issue", "list", "--state", "open", "--label", "ci-broken", "--json", "number"],
-        cwd=repo_root,
-        check=False,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return 0
-    return len(json.loads(res.stdout))
 
 
 PR_STATUS_QUERY = """

@@ -17,19 +17,16 @@ from .config import Config, load_config
 from .db import TaskStore, is_pgid_alive, kill_worker_pgid
 from .gh_client import (
     assign_issue,
-    count_open_ci_issues,
     ensure_labels,
     extract_allow_flags,
     format_maintainer_cc,
     has_human_assignee,
     fetch_failed_check_logs,
-    fetch_failed_run_tail,
     get_issue_detail,
     inspect_pr_status,
     latest_non_bot_comment_ts,
     list_claim_ready_issues,
     list_open_prs,
-    list_latest_base_runs,
     parse_iso_ts,
     post_fsm_comment,
     request_pr_reviewers,
@@ -161,101 +158,6 @@ def get_worktree_last_activity_ts(wt_path: Path) -> int:
     res = run_cmd(["git", "log", "-1", "--format=%ct"], cwd=wt_path, check=False)
     commit_ts = int(res.stdout.strip()) if res.returncode == 0 and res.stdout.strip().isdigit() else 0
     return commit_ts
-
-
-# ---------------------------------------------------------------------------
-# 1. main CI 红灯自动建单（指纹去重 + 全局熔断）
-# ---------------------------------------------------------------------------
-def scan_main_ci_failures(cfg: Config, store: TaskStore, dry_run: bool = False) -> None:
-    now = time.time()
-    lookback_before = now - cfg.ci_lookback_hours * 3600
-    latest_runs = list_latest_base_runs(cfg.repo_root, cfg.base_branch)
-    latest_by_workflow: dict[str, dict] = {}
-    for run in latest_runs:  # gh 返回新→旧：首条即该 workflow 最近一次 completed run
-        latest_by_workflow.setdefault(run.get("workflowName", "CI"), run)
-
-    for wf_name, r in latest_by_workflow.items():
-        # 最新一次已成功：更早的历史 failure 已被绿跑取代，不再建单。
-        if r.get("conclusion") == "success":
-            continue
-        if r.get("conclusion") != "failure":
-            continue
-        created_ts = parse_iso_ts(r.get("createdAt"))
-        if created_ts is not None and created_ts < lookback_before:
-            continue  # 历史陈旧失败不自动开单，避免首次启用时批量刷单
-        run_id = int(r["databaseId"])
-        fetched = fetch_failed_run_tail(cfg.repo_root, run_id)
-        if not fetched.ok:
-            log.warning(
-                "Main CI workflow %s run %d failure logs unavailable (%s); "
-                "skipping incident handling this tick",
-                wf_name,
-                run_id,
-                fetched.error or "unknown error",
-            )
-            continue
-        fp = fetched.fingerprint
-        log_tail = fetched.tail
-        full_fp = f"{wf_name}:{fp}"
-
-        row = store.conn.execute(
-            "SELECT issue_number, last_run_id FROM ci_incidents WHERE fingerprint = ?",
-            (full_fp,),
-        ).fetchone()
-
-        if row:
-            issue_num = row["issue_number"]
-            if row["last_run_id"] != run_id and not dry_run:
-                detail = get_issue_detail(cfg.repo_root, issue_num)
-                if detail.get("state") == "OPEN":
-                    run_gh(
-                        ["issue", "comment", str(issue_num), "--body", f"🔁 同指纹 `main` CI 再次失败：{r['url']}"],
-                        cwd=cfg.repo_root,
-                        check=False,
-                    )
-                    store.conn.execute(
-                        "UPDATE ci_incidents SET last_run_id = ? WHERE fingerprint = ?",
-                        (run_id, full_fp),
-                    )
-                    continue
-                if detail.get("state") not in ("OPEN", "CLOSED"):
-                    # 瞬时故障：保留原 incident 记录，避免重复开单。
-                    continue
-            else:
-                continue
-
-        if count_open_ci_issues(cfg.repo_root) >= cfg.max_open_ci_issues:
-            log.warning("Open ci-broken issues reached circuit breaker (%d), skip auto-create", cfg.max_open_ci_issues)
-            return
-
-        if dry_run:
-            log.info("[DryRun] Would create CI failure issue for %s (run %d)", full_fp, run_id)
-            continue
-
-        init_status = "status:claim-ready" if cfg.auto_claim_ci_issues else "status:triage"
-        title = f"[CI Broken] {wf_name} failed on {cfg.base_branch} ({fp})"
-        body = (
-            f"检测到 `main` 分支 CI 失败（指纹 `ci-fp:{full_fp}`）\n"
-            f"- Workflow: `{wf_name}`\n"
-            f"- Commit: `{r.get('headSha', '')}`\n"
-            f"- Run URL: {r.get('url', '')}\n\n"
-            f"### 失败日志尾部\n```\n{log_tail}\n```"
-        )
-        out = run_gh(
-            [
-                "issue", "create",
-                "--label", f"bug,ci-broken,{init_status}",
-                "--title", title,
-                "--body", body,
-            ],
-            cwd=cfg.repo_root,
-        ).stdout.strip()
-        created_num = int(out.rstrip("/").split("/")[-1])
-        store.conn.execute(
-            "INSERT OR REPLACE INTO ci_incidents (fingerprint, issue_number, last_run_id, created_at) VALUES (?, ?, ?, ?)",
-            (full_fp, created_num, run_id, int(time.time())),
-        )
-        log.info("Created CI incident issue #%d for fingerprint %s", created_num, full_fp)
 
 
 def pause_for_human_takeover(
@@ -1054,7 +956,6 @@ def run_tick(
     dry_run: bool = False,
     budget: "WorkerBudget | None" = None,
 ) -> None:
-    scan_main_ci_failures(cfg, store, dry_run=dry_run)
     scan_active_leases(cfg, store, dry_run=dry_run, budget=budget)
     scan_needs_decision(cfg, store, dry_run=dry_run, budget=budget)
     scan_open_prs(cfg, store, dry_run=dry_run, budget=budget)
